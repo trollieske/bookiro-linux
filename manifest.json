@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.trollieske.bookiro",
+  "name": "Bookiro",
+  "version": "0.3.0",
+  "author": "trollieske",
+  "description": "Open your Bookiro library and control audiobook and podcast playback.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": { "displayName": "Bookiro", "description": "Books, audiobooks and podcasts", "category": "Tools", "allowMultiple": false, "defaultSection": "right" }
+}

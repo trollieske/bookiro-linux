@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Bookiro
+Comment=Read books, listen to audiobooks and podcasts
+Comment[nb]=Les bøker og lytt til lydbøker og podkaster
+Comment[da]=Læs bøger og lyt til lydbøger og podcasts
+Exec=bookiro %f
+Icon=bookiro
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/epub+zip;application/pdf;audio/mpeg;audio/mp4;text/plain;
+StartupWMClass=bookiro
