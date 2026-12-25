@@ -1,6 +1,6 @@
 # Bookiro for Linux
 
-A local library for reading, audiobooks and podcasts. Linux preview for Qt 6 and Omarchy. **Manual setup required.** Install the companion app below before using the marketplace widget. Reading and listening progress stay local. There is no two-way Android sync. See [supported features and limitations](PARITY.md). Left-click the bar button to toggle the compact panel. Middle-click to open or focus the tiled window. Right-click to play or pause. The reader, decoder, imports and torrents run outside the shell.
+A local library for reading, audiobooks and podcasts. Linux preview for Qt 6 and Omarchy. **Manual setup required.** Install the companion app below before using the marketplace widget. Progress stays local unless you choose a sync folder. Linux devices can share it. The Android app cannot yet. See [supported features and limitations](PARITY.md). Left-click the bar button to toggle the compact panel. Middle-click to open or focus the tiled window. Right-click to play or pause. The reader, decoder, imports and torrents run outside the shell.
 
 ![Bookiro with a synthetic library](preview.png)
 
@@ -37,13 +37,15 @@ mkdir "$target" &&
 ## Use
 
 - Open Settings → Follow Omarchy theme to use the live desktop palette. Turn it off for Bookiro black and lime. Settings → Welcome to Bookiro reopens the introduction.
+- The layout follows the window: a sidebar in wide windows, an icon rail in medium ones and a bottom bar in narrow ones and the compact panel.
 - Ctrl+M switches between compact and tiled views. Ctrl+H opens Home. Ctrl+P opens the player. Launch directly with `bookiro --compact`.
 - Drop files or a folder onto the window. Ctrl+O opens files and Ctrl+Shift+O imports a directory. The library references originals. Removing an entry leaves the original file alone.
-- Press Ctrl+1, Ctrl+2 or Ctrl+3 for books, audio or podcasts. Ctrl+G swaps grid and list. Ctrl+F searches the library or open book. Press ? for the shortcut list.
-- In a book use Page Up, Page Down or Space to scroll, Left and Right to page through visible text, Ctrl+D for a bookmark or a selection highlight, F11 for full screen and Escape for the library. Click the section number to jump.
-- Ctrl+Space toggles the player while reading. The top menu cycles the skip interval. The player offers speed, a sleep timer and chapters when ffprobe finds them.
+- Press Ctrl+1, Ctrl+2 or Ctrl+3 for books, audio or podcasts. Ctrl+G swaps grid and list. Ctrl+F or / searches the library or open book. The arrow keys walk the covers and Enter opens one. Right-click, long-press or use the ⋮ button for an item's menu. Press ? for the shortcut list.
+- In a book use Page Up, Page Down or Space to scroll, Left and Right to page through visible text, Ctrl+D for a bookmark or a selection highlight, F11 for full screen and Escape for the library. Ctrl+T opens the table of contents, Ctrl+B the bookmarks and Ctrl+E the text settings. Drag the slider below the page to move through the book.
+- Ctrl+Space toggles the player while reading. Settings (Ctrl+,) holds the skip interval. The player offers speed, a sleep timer and chapters when ffprobe finds them.
 - Ctrl+L opens Sources. Paste a feed or magnet, search Apple Podcasts, browse a public Calibre OPDS feed, find advertised LAN services or supply a direct remote file URL. Refresh podcasts manually. Download episodes from their individual menus.
 - Open a .torrent file or paste a magnet to queue a download. Only transfer material you have rights to. Peers can see your IP and receive pieces during download. Confirm before starting. Pause stops the job, resume rechecks the files. Queued jobs wait for manual resume after restart.
+- Settings → Sync with another device shares positions, bookmarks and highlights through a folder that you already keep in sync, for example with Syncthing. Bookiro checks it at start, every minute and on exit. Files are matched by content, so each device needs its own copy of the same file. The folder holds highlighted text unencrypted. See [the format](SYNC.md).
 - Settings exports to a new unencrypted Linux ZIP. This includes local media and podcast URLs, which may contain private tokens. Store it privately. Import only trusted Bookiro ZIPs. Linux import creates a separate media directory. Matching podcast progress can be replaced. See [port status](PARITY.md) for Android compatibility limits.
 
 ![Welcome to Bookiro](welcome.png)

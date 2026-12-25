@@ -30,11 +30,15 @@ signals:
     void transferEnded();
     void changed();
     void result(QString op, QString src, QVariantMap data);
-    void failed(QString reason);
+    void failed(QString reason, QString op);
 private:
     void persist();
+    void nextImport();
+    void launch(QProcess *process);
     QSettings settings;
     QVariantList rows;
     QProcess *transfer = nullptr;
     QProcess *reader = nullptr;
+    QList<QProcess *> imports;
+    int importing = 0;
 };

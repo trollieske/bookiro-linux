@@ -1,6 +1,8 @@
 #include <QSignalSpy>
 #include <QDir>
 #include <QFile>
+#include <QDateTime>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -14,7 +16,11 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include <csignal>
+#include <memory>
+
 #include "backend.h"
+#include "media.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -51,6 +57,32 @@ QString fakeHyprctl(const QString &directory) {
     QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     return command;
 }
+
+// Puts a python3 first on PATH, so a test decides how the worker behaves. The
+// script finds its directory in the variable "here".
+class FakeWorker {
+public:
+    explicit FakeWorker(const QByteArray &script) : path(qgetenv("PATH")) {
+        write(dir.filePath("python3"), "#!/usr/bin/python3\nimport json, os, signal, subprocess, sys, time\nhere = '"
+                                           + dir.path().toUtf8() + "'\njob = json.load(sys.stdin)\n" + script);
+        QFile::setPermissions(dir.filePath("python3"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("PATH", dir.path().toUtf8() + ":" + path);
+    }
+    ~FakeWorker() { qputenv("PATH", path); }
+    QTemporaryDir dir;
+
+private:
+    QByteArray path;
+};
+
+// The process ID a fake worker wrote to a file, once the whole line is there.
+int pidIn(const QString &path) {
+    QFile file(path);
+    const QByteArray text = file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    return text.endsWith('\n') ? text.trimmed().toInt() : 0;
+}
+
+bool alive(int pid) { return pid > 0 && ::kill(pid, 0) == 0; }
 
 QJsonObject readCatalog(const QString &path) {
     QFile file(path);
@@ -161,6 +193,50 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
     }
     return found;
 }
+
+// Main.qml with a temporary language and theme, shown and focused.
+struct Stage {
+    QTemporaryDir dir;
+    Translator translator{dir.path() + "/language"};
+    Theme theme{dir.path()};
+    Backend backend;
+    QStringList warnings;
+    QQmlApplicationEngine engine;
+    QQuickWindow *window = nullptr;
+
+    Stage() {
+        // Tests share one settings file, so begin with an empty library.
+        for (const auto &row : backend.library())
+            backend.remove(row.toMap()["key"].toString());
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        if (engine.rootObjects().isEmpty())
+            return;
+        window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        window->resize(1300, 800);
+        window->requestActivate();
+    }
+    bool ready() { return window && QTest::qWaitForWindowActive(window); }
+    QQuickItem *find(const QString &name) { return item(window->contentItem(), name); }
+    // Text files, each long enough to scroll.
+    QString shelve(const QString &name, int count) {
+        const QString folder = dir.filePath(name);
+        QDir().mkpath(folder);
+        for (int i = 0; i < count; ++i) {
+            QByteArray text;
+            for (int line = 0; line < 60; ++line)
+                text += "Line " + QByteArray::number(line) + " of a text that goes on for a good while, so that it wraps in every layout.\n";
+            write(folder + QString("/Book %1.txt").arg(i, 4, 10, QChar('0')), text);
+        }
+        return folder;
+    }
+};
 
 } // namespace
 
@@ -364,6 +440,355 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
+    void failedWorkersAreReportedOnceAndLeaveNothing() {
+        FakeWorker worker("if job['src'] == 'crash': os.kill(os.getpid(), signal.SIGKILL)\n"
+                          "if job['src'] == 'exit': sys.exit(3)\n"
+                          "if job['src'] == 'noise': print('not json')\n");
+        Backend backend;
+        QSignalSpy failed(&backend, &Backend::failed);
+        int expected = 0;
+        for (const QString src : {"crash", "exit", "noise"}) {
+            backend.run("read", src);
+            ++expected;
+            QTRY_COMPARE(failed.size(), expected);
+            QTRY_VERIFY(backend.findChildren<QProcess *>().isEmpty());
+            QCOMPARE(failed.size(), expected);
+        }
+        // Without Python there is a message too, and a transfer can be started again.
+        const auto path = qgetenv("PATH");
+        qputenv("PATH", "/nonexistent");
+        QSignalSpy ended(&backend, &Backend::transferEnded);
+        backend.run("torrent", "one");
+        QTRY_COMPARE(ended.size(), 1);
+        QCOMPARE(failed.size(), ++expected);
+        qputenv("PATH", path);
+        backend.run("torrent", "exit");
+        QTRY_COMPARE(ended.size(), 2);
+        QCOMPARE(failed.size(), ++expected);
+    }
+
+    void stoppedWorkersTakeTheirToolsAlong() {
+        // A worker waits for tools like ebook-convert and curl, and cleans up
+        // its temporary files when interrupted.
+        FakeWorker worker("name = here + '/' + job['src']\n"
+                          "try:\n"
+                          "    tool = subprocess.Popen(['sleep', '60'])\n"
+                          "    open(name, 'w').write(f'{tool.pid}\\n')\n"
+                          "    tool.wait()\n"
+                          "finally:\n"
+                          "    open(name + '.cleaned', 'w').close()\n");
+        const auto tool = [&](const char *name) { return pidIn(worker.dir.filePath(name)); };
+        {
+            Backend backend;
+            QSignalSpy failed(&backend, &Backend::failed);
+            backend.run("read", "first");
+            QTRY_VERIFY(alive(tool("first")));
+            backend.run("read", "second");
+            QTRY_VERIFY(!alive(tool("first")));
+            QTRY_VERIFY(QFile::exists(worker.dir.filePath("first.cleaned")));
+            backend.run("torrent", "third");
+            QTRY_VERIFY(alive(tool("third")));
+            backend.stopTransfer();
+            QTRY_VERIFY(!alive(tool("third")));
+            QTRY_VERIFY(alive(tool("second")));
+            QVERIFY(failed.isEmpty());
+        }
+        // Leaving the app stops the rest.
+        QTRY_VERIFY(!alive(tool("second")));
+        QVERIFY(QFile::exists(worker.dir.filePath("second.cleaned")));
+    }
+
+    void aStubbornWorkerIsKilled() {
+        FakeWorker worker("signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                          "open(here + '/' + job['src'], 'w').write(f'{os.getpid()}\\n')\n"
+                          "time.sleep(60)\n");
+        const auto pid = [&](const char *name) { return pidIn(worker.dir.filePath(name)); };
+        QElapsedTimer leaving;
+        {
+            Backend backend;
+            backend.run("read", "first");
+            QTRY_VERIFY(alive(pid("first")));
+            backend.run("read", "second");
+            QTRY_VERIFY(alive(pid("second")));
+            QTRY_VERIFY(!alive(pid("first")));
+            leaving.start();
+        }
+        QVERIFY(!alive(pid("second")));
+        QVERIFY(leaving.elapsed() < 4000);
+    }
+
+    void manyImportsRunAFewAtATime() {
+        FakeWorker worker("mark = f\"{here}/{os.getpid()}.running\"\n"
+                          "open(mark, 'w').close()\n"
+                          "time.sleep(.1)\n"
+                          "print(json.dumps(dict(rows=[dict(key=job['src'], kind=0,\n"
+                          "    title=str(len([n for n in os.listdir(here) if n.endswith('.running')])))])), flush=True)\n"
+                          "os.unlink(mark)\n");
+        Backend backend;
+        const auto before = backend.library().size();
+        for (int i = 0; i < 40; ++i)
+            backend.run("scan", QString("/many/%1.txt").arg(i));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.library().size(), before + 40, 20000);
+        for (int i = 0; i < 40; ++i) {
+            const auto row = backend.library().value(i).toMap();
+            QVERIFY(row["key"].toString().startsWith("/many/"));
+            QVERIFY2(row["title"].toInt() <= 4, qPrintable(row["title"].toString() + " at once"));
+        }
+        for (int i = 0; i < 40; ++i)
+            backend.remove(QString("/many/%1.txt").arg(i));
+        // One that fails to start gives its place to the next.
+        const auto path = qgetenv("PATH");
+        qputenv("PATH", "/nonexistent");
+        QSignalSpy failed(&backend, &Backend::failed);
+        for (int i = 0; i < 6; ++i)
+            backend.run("scan", "/none");
+        QTRY_COMPARE(failed.size(), 6);
+        qputenv("PATH", path);
+        QTRY_VERIFY(backend.findChildren<QProcess *>().isEmpty());
+    }
+
+    void oddFilenamesReachTheLibrary() {
+        QTemporaryDir dir;
+        Backend backend;
+        for (const QString name : {"æøå % 100%25 #1?.txt", "two\nlines.txt", "-dash 'n' \"quotes\";$(x).txt", "é日本🎧.txt"}) {
+            const auto path = dir.filePath(name);
+            QVERIFY(write(path, "Hello"));
+            QCOMPARE(backend.path(backend.local(path)), path);
+            backend.OpenFiles({"--compact", path});
+            QTRY_COMPARE_WITH_TIMEOUT(backend.library().value(0).toMap()["key"].toString(), path, 5000);
+            backend.save("page" + path, 7);
+            QCOMPARE(backend.get("page" + path, 0).toInt(), 7);
+            backend.remove(path);
+        }
+    }
+
+    void settingsOfEarlierVersionsAndLargeLibrariesLast() {
+        // What 0.3.0 and 0.3.1 wrote: the library as JSON, everything else as
+        // state/<hex of the name>.
+        const QString key = "/books/Ærlig 100%.epub";
+        const auto hex = [](const QString &name) { return "state/" + QString::fromLatin1(name.toUtf8().toHex()); };
+        QVariant kept;
+        {
+            QSettings old("Bookiro", "Bookiro");
+            kept = old.value("library");
+            QJsonArray rows{QJsonObject{{"key", key}, {"title", "Ærlig"}, {"kind", 0}}};
+            for (int i = 1; i < 2000; ++i)
+                rows.append(QJsonObject{{"key", QString("/books/%1.epub").arg(i)}, {"title", "Book"}, {"kind", 0}});
+            old.setValue("library", QJsonDocument(rows).toJson(QJsonDocument::Compact));
+            old.setValue(hex("page" + key), 12);
+            old.setValue(hex("offset" + key), .25);
+            old.setValue(hex("marks" + key), "[{\"page\":3,\"label\":\"@★, \\\"x\\\"\"}]");
+            old.setValue(hex("font"), 26);
+            for (int i = 1; i < 2000; ++i)
+                for (const char *name : {"page", "offset", "progress", "pos", "marks"})
+                    old.setValue(hex(name + QString("/books/%1.epub").arg(i)), QString(200, 'x'));
+        }
+        {
+            Backend backend;
+            QCOMPARE(backend.library().size(), 2000);
+            QCOMPARE(backend.library().first().toMap()["title"].toString(), QString("Ærlig"));
+            QCOMPARE(backend.get("page" + key, 0).toInt(), 12);
+            QCOMPARE(backend.get("offset" + key, 0).toDouble(), .25);
+            QCOMPARE(backend.get("marks" + key, "").toString(), QString("[{\"page\":3,\"label\":\"@★, \\\"x\\\"\"}]"));
+            QCOMPARE(backend.get("font", 22).toInt(), 26);
+            backend.save("page" + key, 13);
+            QElapsedTimer writing;
+            writing.start();
+            backend.flush();
+            qInfo() << "Saved 2000 items and 10000 states in" << writing.elapsed() << "ms";
+            // Another process sees it at once, as after a crash here.
+            QSettings reread(QSettings("Bookiro", "Bookiro").fileName(), QSettings::IniFormat);
+            QCOMPARE(reread.value(hex("page" + key)).toInt(), 13);
+        }
+        QSettings settings("Bookiro", "Bookiro");
+        settings.remove("state");
+        settings.setValue("library", kept);
+    }
+
+    void desktopControlsFollowThePlayer() {
+        QQmlApplicationEngine engine;
+        engine.loadData(R"QML(import QtQuick
+Window {
+    property string playState: "Stopped"
+    property string mediaTitle
+    property real mediaPosition
+    property real mediaDuration
+    property var player: QtObject { property real playbackRate: 1.5 }
+    function toggle() { playState = playState === "Playing" ? "Paused" : "Playing" }
+    function seekTo(ms) { mediaPosition = ms }
+})QML");
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        QVERIFY(window);
+        MediaRoot root(window);
+        Media media(window);
+        // What the specification requires of every player.
+        for (const char *name : {"SupportedUriSchemes", "SupportedMimeTypes"})
+            QVERIFY2(root.property(name).isValid(), name);
+        for (const char *name : {"Rate", "MinimumRate", "MaximumRate", "Volume"})
+            QVERIFY2(media.property(name).isValid(), name);
+        QVERIFY(media.metaObject()->indexOfSignal("Seeked(qlonglong)") >= 0);
+        QCOMPARE(media.property("Rate").toDouble(), 1.5);
+        QVERIFY(!media.property("CanPlay").toBool());
+
+        window->setProperty("mediaTitle", "Book");
+        QVERIFY(media.property("CanPlay").toBool());
+        // A stream without a length can't be sought in.
+        QVERIFY(!media.property("CanSeek").toBool());
+        window->setProperty("mediaPosition", 5000);
+        media.Seek(15000000);
+        QCOMPARE(media.position(), 5000000);
+        window->setProperty("mediaDuration", 60000);
+        QVERIFY(media.property("CanSeek").toBool());
+        QCOMPARE(media.property("Metadata").toMap()["mpris:length"].toLongLong(), 60000000);
+
+        QSignalSpy seeked(&media, SIGNAL(Seeked(qlonglong)));
+        const QDBusObjectPath track("/bookiro/current");
+        media.SetPosition(track, 20000000);
+        QCOMPARE(media.position(), 20000000);
+        QCOMPARE(seeked.size(), 1);
+        QCOMPARE(seeked.last().first().toLongLong(), 20000000);
+        // Positions outside the track are ignored; playing on is no seek.
+        media.SetPosition(track, 61000000);
+        media.SetPosition(track, -1);
+        media.SetPosition(QDBusObjectPath("/other"), 1000000);
+        QCOMPARE(media.position(), 20000000);
+        media.Play();
+        QCOMPARE(media.status(), QString("Playing"));
+        window->setProperty("mediaPosition", 20100);
+        QCOMPARE(seeked.size(), 1);
+        media.Seek(-30000000);
+        QCOMPARE(media.position(), 0);
+        QCOMPARE(seeked.size(), 2);
+    }
+
+    void syncMovesBetweenDevices() {
+        // A phone's file, written as Readium would name the place, reaches the
+        // open book, and what is done here reaches the shared folder.
+        QTemporaryDir dir;
+        const auto path = dir.filePath("Book.epub");
+        QProcess zip;
+        zip.start("python3", {"-c", R"PY(
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as z:
+    z.writestr('META-INF/container.xml', '<container><rootfile full-path="OEBPS/b.opf"/></container>')
+    z.writestr('OEBPS/b.opf', '<package><item id="a" href="one.xhtml"/><item id="b" href="to%20.xhtml"/><itemref idref="a"/><itemref idref="b"/></package>')
+    z.writestr('OEBPS/one.xhtml', ''.join(f'<p>First   chapter\n     line {i} goes on for a while here.</p>' for i in range(300)))
+    z.writestr('OEBPS/to .xhtml', ''.join(f'<p>Second chapter line {i} goes on for a while here.</p>' for i in range(300)))
+)PY", path});
+        QVERIFY(zip.waitForFinished(10000));
+        QCOMPARE(zip.exitCode(), 0);
+        const auto shared = dir.filePath("shared");
+        QVERIFY(QDir().mkpath(shared));
+
+        Translator translator(dir.path() + "/language");
+        Theme theme(dir.path());
+        Backend backend;
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors) warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        auto *reader = item(window->contentItem(), "readerText");
+        auto *view = item(window->contentItem(), "viewport");
+        backend.run("scan", path);
+        QTRY_VERIFY_WITH_TIMEOUT(reader->property("length").toInt() > 0, 5000);
+        QTest::qWait(150);
+
+        auto json = [](const QVariant &value) { return QJsonDocument::fromJson(value.toString().toUtf8()); };
+        // Opening a book is not a move.
+        QVERIFY(QMetaObject::invokeMethod(window, "remember"));
+        QVERIFY(backend.get("pos" + path, "").toString().isEmpty());
+        QTest::keyClick(window, Qt::Key_Right);
+        QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier);
+        QVERIFY(QMetaObject::invokeMethod(window, "remember"));
+        const auto moved = json(backend.get("pos" + path, "")).object();
+        QVERIFY(moved["updated"].toDouble() > 1);
+        QCOMPARE(moved["locator"].toObject()["href"].toString(), QString("OEBPS/one.xhtml"));
+
+        QVERIFY(QMetaObject::invokeMethod(window, "shareWith", Q_ARG(QVariant, shared)));
+        auto exported = [&] { return QDir(shared).entryList({"bookiro-sync-*.json"}, QDir::Files); };
+        QTRY_COMPARE_WITH_TIMEOUT(exported().size(), 1, 5000);
+        QTRY_VERIFY(!window->property("syncStatus").toString().isEmpty());
+        QFile own(shared + "/" + exported().first());
+        QVERIFY(own.open(QIODevice::ReadOnly));
+        const auto items = QJsonDocument::fromJson(own.readAll()).object()["items"].toObject();
+        QCOMPARE(items.size(), 1);
+        const auto id = items.keys().first();
+        const auto mine = items[id].toObject()["marks"].toObject();
+        QCOMPARE(mine.size(), 1);
+
+        const double later = QDateTime::currentMSecsSinceEpoch() + 5000;
+        const QJsonObject place{{"href", "OEBPS/to%20.xhtml"}, {"type", "application/xhtml+xml"},
+            {"locations", QJsonObject{{"progression", 0.5}, {"totalProgression", 0.75}}}};
+        QJsonObject quote = place;
+        quote["text"] = QJsonObject{{"highlight", "chapter line\n 151 goes"}};
+        const QJsonObject phone{{"format", "bookiro.sync"}, {"version", 1}, {"device", "phone123"},
+            {"items", QJsonObject{{id, QJsonObject{
+                {"position", QJsonObject{{"updated", later}, {"locator", place}}},
+                {"marks", QJsonObject{
+                    {"phone-1", QJsonObject{{"updated", later}, {"kind", "highlight"}, {"label", "151"}, {"locator", quote}}},
+                    {mine.keys().first(), QJsonObject{{"updated", later}, {"deleted", true}}}}}}}}}};
+        QVERIFY(write(shared + "/bookiro-sync-phone123.json", QJsonDocument(phone).toJson()));
+        QVERIFY(QMetaObject::invokeMethod(window, "syncNow", Q_ARG(QVariant, false)));
+        QTRY_VERIFY_WITH_TIMEOUT(window->property("page").toInt() >= 2, 5000);
+        QTest::qWait(150);
+        int offset = 0;
+        QVERIFY(QMetaObject::invokeMethod(reader, "positionAt", Q_RETURN_ARG(int, offset), Q_ARG(double, 1.0),
+                                          Q_ARG(double, view->property("contentY").toDouble())));
+        QString shown;
+        QVERIFY(QMetaObject::invokeMethod(reader, "getText", Q_RETURN_ARG(QString, shown), Q_ARG(int, offset), Q_ARG(int, offset + 400)));
+        QVERIFY2(shown.contains("Second chapter line 15") || shown.contains("Second chapter line 14"), qPrintable(shown));
+
+        const auto marks = json(backend.get("marks" + path, "")).array();
+        QCOMPARE(marks.size(), 1);
+        const auto mark = marks.first().toObject();
+        QCOMPARE(mark["id"].toString(), QString("phone-1"));
+        QVERIFY(mark["page"].toInt() >= 2);
+        if (mark["page"].toInt() == window->property("page").toInt()) {
+            QVERIFY(QMetaObject::invokeMethod(reader, "getText", Q_RETURN_ARG(QString, shown),
+                                              Q_ARG(int, mark["start"].toInt()), Q_ARG(int, mark["end"].toInt())));
+            QCOMPARE(shown, QString("chapter line 151 goes"));
+        }
+        // Arriving is not a move either.
+        QVERIFY(QMetaObject::invokeMethod(window, "remember"));
+        QCOMPARE(json(backend.get("pos" + path, "")).object()["updated"].toDouble(), later);
+        // The phone's clock runs ahead. What is done here now still counts as newer.
+        QTest::keyClick(window, Qt::Key_Left);
+        QTRY_VERIFY(QMetaObject::invokeMethod(window, "remember")
+                    && json(backend.get("pos" + path, "")).object()["updated"].toDouble() > later);
+        QVERIFY(QMetaObject::invokeMethod(window, "dropMark", Q_ARG(QVariant, 0)));
+        QVERIFY(json(backend.get("gone" + path, "")).object()["phone-1"].toDouble() > later);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QVERIFY(QMetaObject::invokeMethod(window, "shareWith", Q_ARG(QVariant, QString())));
+        backend.remove(path);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
+    void lastPositionLeavesBeforeTheAppDoes() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("Tape.mp3");
+        QVERIFY(write(path, "sound"));
+        {
+            Backend backend;
+            const QJsonObject row{{"key", path}, {"kind", 1},
+                {"position", QJsonObject{{"updated", 1000}, {"ms", 4321}, {"finished", false}}}};
+            backend.run("sync", QJsonDocument(QJsonObject{{"folder", dir.path()}, {"device", "leaving1"},
+                {"rows", QJsonArray{row}}}).toJson());
+        }
+        QFile file(dir.filePath("bookiro-sync-leaving1.json"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QVERIFY(file.readAll().contains("4321"));
+    }
+
     void windowLoadsAndAnswersTheKeyboard() {
         // A temp language and theme, so the test never depends on the desktop's.
         QTemporaryDir dir;
@@ -433,6 +858,19 @@ private slots:
         QVERIFY(top()>0);
         panel->requestActivate();
         QTRY_VERIFY_WITH_TIMEOUT(panel->isActive(),1000);
+        // A layer loses keyboard focus when another client or popup takes it.
+        QQuickWindow other;
+        other.show();
+        other.requestActivate();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel->isActive(), 1000);
+        QTest::qWait(350);
+        QVERIFY(panel->isVisible() && !window->isVisible());
+        QVERIFY(reader->window() == panel);
+        QVERIFY(QMetaObject::invokeMethod(window, "raiseCurrent"));
+        QVERIFY(panel->isVisible() && !window->isVisible());
+        other.hide();
+        panel->requestActivate();
+        QTRY_VERIFY_WITH_TIMEOUT(panel->isActive(),1000);
         QTest::keyClick(panel, Qt::Key_M, Qt::ControlModifier);
         QTRY_VERIFY_WITH_TIMEOUT(!panel->isVisible() && window->isVisible(),1000);
         QTest::qWait(120);
@@ -486,6 +924,8 @@ private slots:
                 QTRY_VERIFY(window->property("mediaDuration").toInt()>0);
                 auto *playerDialog=window->findChild<QObject *>("nowPlaying");
                 QVERIFY(playerDialog);
+                if (!playerDialog->property("visible").toBool())
+                    QTest::keyClick(window,Qt::Key_P,Qt::ControlModifier);
                 QTRY_VERIFY(playerDialog->property("visible").toBool());
                 QTest::keyClick(window,Qt::Key_Escape);
                 QTRY_VERIFY(!playerDialog->property("visible").toBool());
@@ -517,6 +957,277 @@ private slots:
         }
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void layoutFollowsTheWindow() {
+        // Sidebar, rail or bottom bar by width, a shelf the arrows walk, and
+        // a table of contents beside the page.
+        QTemporaryDir dir;
+        QProcess zip;
+        zip.start("python3", {"-c", R"PY(
+import sys, zipfile
+for name in ('Alpha', 'Beta'):
+    with zipfile.ZipFile(f'{sys.argv[1]}/{name}.epub', 'w') as z:
+        z.writestr('META-INF/container.xml', '<container><rootfile full-path="b.opf"/></container>')
+        z.writestr('b.opf', '<package><item id="a" href="one.xhtml"/><item id="b" href="two.xhtml"/><itemref idref="a"/><itemref idref="b"/></package>')
+        for part in ('one', 'two'):
+            z.writestr(part + '.xhtml', ''.join(f'<p>Chapter {part} line {i} goes on for a while.</p>' for i in range(200)))
+)PY", dir.path()});
+        QVERIFY(zip.waitForFinished(10000));
+        QCOMPARE(zip.exitCode(), 0);
+
+        Translator translator(dir.path() + "/language");
+        Theme theme(dir.path());
+        Backend backend;
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors) warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        if (auto *welcome = window->findChild<QObject *>("welcome"); welcome->property("visible").toBool())
+            QMetaObject::invokeMethod(welcome, "close");
+
+        auto *sidebar = item(window->contentItem(), "sidebar");
+        auto *bottom = item(window->contentItem(), "bottomBar");
+        QVERIFY(sidebar && bottom);
+        window->resize(1300, 800);
+        QTRY_COMPARE(sidebar->width(), 232.0);
+        QVERIFY(sidebar->isVisible() && !bottom->isVisible());
+        window->resize(900, 700);
+        QTRY_COMPARE(sidebar->width(), 88.0);
+        window->resize(480, 674);
+        QTRY_VERIFY(!sidebar->isVisible());
+        QVERIFY(bottom->isVisible());
+        window->resize(1300, 800);
+        QTRY_VERIFY(sidebar->isVisible());
+
+        const auto books = [&] {
+            int n = 0;
+            for (const auto &row : backend.library())
+                n += row.toMap()["key"].toString().startsWith(dir.path());
+            return n;
+        };
+        backend.run("scan", dir.path());
+        QTRY_COMPARE_WITH_TIMEOUT(books(), 2, 5000);
+        QTest::keyClick(window, Qt::Key_1, Qt::ControlModifier);
+        auto *shelf = item(window->contentItem(), "shelf");
+        QVERIFY(shelf);
+        QTRY_VERIFY(shelf->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(shelf, "forceActiveFocus"));
+        QVERIFY(shelf->setProperty("currentIndex", 0));
+        QTest::keyClick(window, Qt::Key_Right);
+        QCOMPARE(shelf->property("currentIndex").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Return);
+        // Another job's failure is no reason to close the book being opened.
+        emit backend.failed("A feed is away", "feed");
+        auto *reader = item(window->contentItem(), "readerText");
+        QTRY_VERIFY_WITH_TIMEOUT(reader->property("length").toInt() > 0, 5000);
+
+        auto *side = item(window->contentItem(), "side");
+        QVERIFY(side);
+        const bool open = side->isVisible();
+        QTest::keyClick(window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(side->isVisible(), !open);
+        auto *type = window->findChild<QObject *>("typeMenu");
+        QVERIFY(type);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(type->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(!type->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(window->property("settingsOpen").toBool());
+        QTest::qWait(100);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
+    void keysReachWhatHasFocus() {
+        // Single keys are shortcuts only while nothing else wants them.
+        Stage app;
+        QVERIFY(app.ready());
+        QTest::keyClick(app.window, Qt::Key_Comma, Qt::ControlModifier);
+        const QString wanted = "Follow Omarchy theme";
+        const auto focused = [&] {
+            auto *at = app.window->activeFocusItem();
+            return at ? at->property("text").toString() : QString();
+        };
+        for (int i = 0; i < 40 && focused() != wanted; ++i)
+            QTest::keyClick(app.window, Qt::Key_Tab);
+        QCOMPARE(focused(), wanted);
+        const bool before = app.window->property("desktopColors").toBool();
+        QTest::keyClick(app.window, Qt::Key_Space);
+        QCOMPARE(app.window->property("desktopColors").toBool(), !before);
+        QTest::keyClick(app.window, Qt::Key_Return);
+        QCOMPARE(app.window->property("desktopColors").toBool(), before);
+
+        auto *search = app.find("search");
+        auto *help = app.window->findChild<QObject *>("help");
+        QVERIFY(search && help);
+        QTest::keyClick(app.window, Qt::Key_1, Qt::ControlModifier);
+        QTest::keyClick(app.window, Qt::Key_Slash);
+        QTRY_VERIFY(search->hasActiveFocus());
+        for (const char key : {'a', '/', '?', ' ', 'b'})
+            QTest::keyClick(app.window, key);
+        QCOMPARE(search->property("text").toString(), QString("a/? b"));
+        QVERIFY(!help->property("visible").toBool());
+
+        // Escape empties the field before it puts the panel away.
+        auto *panel = app.window->findChild<QQuickWindow *>("pocket");
+        QTest::keyClick(app.window, Qt::Key_M, Qt::ControlModifier);
+        QTRY_VERIFY(panel->isVisible());
+        panel->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(panel));
+        QVERIFY(QMetaObject::invokeMethod(search, "forceActiveFocus"));
+        QTest::keyClick(panel, Qt::Key_X);
+        QTest::keyClick(panel, Qt::Key_Escape);
+        QVERIFY(panel->isVisible());
+        QCOMPARE(search->property("text").toString(), QString());
+        QTest::keyClick(panel, Qt::Key_M, Qt::ControlModifier);
+        QTRY_VERIFY(app.window->isVisible());
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+    }
+
+    void placeHoldsWhenTheWindowChanges() {
+        Stage app;
+        QVERIFY(app.ready());
+        const auto path = app.shelve("one", 1) + "/Book 0000.txt";
+        app.backend.run("scan", path);
+        auto *reader = app.find("readerText");
+        auto *view = app.find("viewport");
+        QTRY_VERIFY_WITH_TIMEOUT(reader->property("length").toInt() > 0, 5000);
+        QTest::qWait(150);
+        const auto top = [&] {
+            int at = 0;
+            QMetaObject::invokeMethod(reader, "positionAt", Q_RETURN_ARG(int, at), Q_ARG(double, 1.0),
+                                      Q_ARG(double, view->property("contentY").toDouble() + 2));
+            return at;
+        };
+        for (int i = 0; i < 3; ++i)
+            QTest::keyClick(app.window, Qt::Key_Right);
+        const int place = top();
+        QVERIFY(place > 1000);
+        // Narrower and wider in turn, as when tiles are rearranged.
+        for (const QSize &size : {QSize(900, 700), QSize(480, 674), QSize(1024, 600), QSize(420, 500), QSize(1300, 800)}) {
+            app.window->resize(size);
+            QTest::qWait(150);
+            QVERIFY2(qAbs(top() - place) < 130, qPrintable(QString("%1 px: %2, was %3").arg(size.width()).arg(top()).arg(place)));
+        }
+        QVERIFY2(qAbs(top() - place) < 5, qPrintable(QString("%1, was %2").arg(top()).arg(place)));
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+    }
+
+    void contentsComeUpFromTheBarePage() {
+        Stage app;
+        QVERIFY(app.ready());
+        app.backend.run("scan", app.shelve("one", 1) + "/Book 0000.txt");
+        QTRY_VERIFY_WITH_TIMEOUT(app.find("readerText")->property("length").toInt() > 0, 5000);
+        auto *side = app.find("side");
+        auto *shade = app.find("shade");
+        QVERIFY(side && shade);
+        QVERIFY(app.window->setProperty("panel", false));
+        QVERIFY(QMetaObject::invokeMethod(app.window, "chrome"));
+        QTest::keyClick(app.window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_VERIFY(side->isVisible());
+        // Hidden with the rest of the interface, it leaves no shade behind.
+        QVERIFY(QMetaObject::invokeMethod(app.window, "chrome"));
+        QTRY_VERIFY(!side->isVisible());
+        app.window->resize(480, 674);
+        QTRY_COMPARE(app.window->width(), 480);
+        QVERIFY(!shade->isVisible());
+        // In a narrow reader a finger can still reach the search.
+        QVERIFY(QMetaObject::invokeMethod(app.window, "chrome"));
+        QVERIFY(app.find("find"));
+        QTRY_VERIFY(app.find("find")->isVisible());
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+    }
+
+    void shelfKeepsItsPlace() {
+        Stage app;
+        QVERIFY(app.ready());
+        app.backend.run("scan", app.shelve("many", 80));
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 80, 10000);
+        QTest::keyClick(app.window, Qt::Key_1, Qt::ControlModifier);
+        auto *shelf = app.find("shelf");
+        QTRY_VERIFY(shelf->hasActiveFocus());
+        QTRY_COMPARE(shelf->property("count").toInt(), 80);
+        QVERIFY(shelf->setProperty("currentIndex", 40));
+        QTRY_VERIFY(shelf->property("contentY").toDouble() > 500);
+        QTest::qWait(400);
+        const double top = shelf->property("contentY").toDouble();
+        app.backend.remove(app.backend.library().at(40).toMap()["key"].toString());
+        QTRY_COMPARE(shelf->property("count").toInt(), 79);
+        QTest::qWait(400);
+        QCOMPARE(shelf->property("currentIndex").toInt(), 40);
+        QVERIFY2(qAbs(shelf->property("contentY").toDouble() - top) < 5, qPrintable(QString::number(shelf->property("contentY").toDouble())));
+
+        // The arrows still walk the shelf after a visit to a book.
+        QTest::keyClick(app.window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(app.find("readerText")->property("length").toInt() > 0, 5000);
+        QTest::keyClick(app.window, Qt::Key_Escape);
+        QTRY_VERIFY(shelf->isVisible());
+        QTest::keyClick(app.window, Qt::Key_Right);
+        QCOMPARE(shelf->property("currentIndex").toInt(), 41);
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+    }
+
+    void longPressAsksUnderTheFinger() {
+        Stage app;
+        QVERIFY(app.ready());
+        app.backend.run("scan", app.shelve("few", 3));
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 3, 5000);
+        QTest::keyClick(app.window, Qt::Key_1, Qt::ControlModifier);
+        auto *menu = app.window->findChild<QObject *>("itemMenu");
+        QVERIFY(menu);
+        QCursor::setPos(app.window->mapToGlobal(QPoint(20, 20)));
+        QTest::qWait(150);
+        const QPoint finger(620, 300);
+        std::unique_ptr<QPointingDevice> screen(QTest::createTouchDevice());
+        QTest::touchEvent(app.window, screen.get()).press(0, finger);
+        QTRY_VERIFY_WITH_TIMEOUT(menu->property("visible").toBool(), 2000);
+        QTest::touchEvent(app.window, screen.get()).release(0, finger);
+        const QPointF at(menu->property("x").toDouble(), menu->property("y").toDouble());
+        auto *over = menu->property("parent").value<QQuickItem *>();
+        const QPointF shown = over->mapToScene(at);
+        QVERIFY2((shown - finger).manhattanLength() < 60, qPrintable(QString("%1,%2").arg(shown.x()).arg(shown.y())));
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+    }
+
+    void dialogsFitAndAct() {
+        Stage app;
+        QVERIFY(app.ready());
+        // A paused torrent can be dropped in every layout.
+        QVERIFY(app.window->setProperty("pending", QStringList{"magnet:?xt=urn:btih:0000", "magnet:?xt=urn:btih:1111"}));
+        auto *jobs = app.window->findChild<QObject *>("jobs");
+        QVERIFY(jobs && QMetaObject::invokeMethod(jobs, "open"));
+        QTRY_VERIFY(jobs->property("opened").toBool());
+        auto *drop = item(app.window->contentItem(), "dropTransfer");
+        QVERIFY(drop && drop->isVisible());
+        QTest::mouseClick(app.window, Qt::LeftButton, {}, drop->mapToScene({drop->width() / 2, drop->height() / 2}).toPoint());
+        QTRY_COMPARE(app.window->property("pending").toList().size(), 1);
+        QVERIFY(app.window->setProperty("pending", QStringList{}));
+        QVERIFY(QMetaObject::invokeMethod(jobs, "close"));
+        QTRY_VERIFY(!jobs->property("visible").toBool());
+
+        auto *help = app.window->findChild<QObject *>("help");
+        app.window->setMinimumSize({360, 460});
+        app.window->resize(360, 500);
+        QTRY_COMPARE(app.window->height(), 500);
+        QVERIFY(QMetaObject::invokeMethod(help, "open"));
+        QTRY_VERIFY(help->property("opened").toBool());
+        QVERIFY(help->property("y").toDouble() >= 0);
+        QVERIFY(help->property("height").toDouble() <= 500);
+        QTest::keyClick(app.window, Qt::Key_Escape);
+        QTRY_VERIFY(!help->property("visible").toBool());
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
     }
 };
 

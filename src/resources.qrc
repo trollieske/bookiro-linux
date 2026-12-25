@@ -1,6 +1,7 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file>locator.js</file>
         <file>worker.py</file>
         <file alias="bookiro.png">../share/bookiro.png</file>
         <file alias="mark.png">../share/mark.png</file>

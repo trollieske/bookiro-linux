@@ -22,7 +22,7 @@ int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     QLoggingCategory::setFilterRules("qt.multimedia.ffmpeg*.debug=false\nqt.multimedia.ffmpeg*.info=false");
     app.setApplicationName("bookiro");
-    app.setApplicationVersion("0.3.0");
+    app.setApplicationVersion("0.4.0");
 
     // Matches the window to bookiro.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
@@ -45,7 +45,10 @@ int main(int argc, char *argv[]) {
     const QString path = "/io/github/trollieske/Bookiro";
     const bool preview = qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT");
     if (!preview && bus.isConnected()) {
+        // Whoever holds the name must already answer, so the object goes first.
+        bus.registerObject(path, &backend, QDBusConnection::ExportScriptableSlots);
         if (!bus.registerService(service)) {
+            bus.unregisterObject(path);
             QStringList paths;
             if (app.arguments().contains("--compact")) paths << "--compact";
             for (const auto &arg : app.arguments().mid(1))
@@ -54,7 +57,6 @@ int main(int argc, char *argv[]) {
             if (instance.call("OpenFiles", paths).type() == QDBusMessage::ReplyMessage) return 0;
             return 1;
         }
-        bus.registerObject(path, &backend, QDBusConnection::ExportScriptableSlots);
     }
 
     QQmlApplicationEngine engine;
@@ -104,5 +106,11 @@ int main(int argc, char *argv[]) {
         new Media(window);
         bus.registerObject("/org/mpris/MediaPlayer2", window, QDBusConnection::ExportAdaptors);
     }
-    return app.exec();
+    const int code = app.exec();
+    // A last sync may still be running. A new Bookiro can start meanwhile.
+    if (!preview) {
+        bus.unregisterService("org.mpris.MediaPlayer2.bookiro");
+        bus.unregisterService(service);
+    }
+    return code;
 }

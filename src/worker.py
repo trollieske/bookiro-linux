@@ -1,27 +1,39 @@
 """Short-lived, isolated media jobs. Only plain text and local image paths reach Qt."""
 import hashlib
+import io
 import json
 import os
 import posixpath
 import re
+import signal
+import string
 import subprocess
 import sys
 import tempfile
 import time
 import zipfile
+import zlib
+from html.entities import html5
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
 BOOKS = 'epub pdf txt md markdown html htm fb2 cbz cbr mobi azw azw3'.split()
 AUDIO = 'mp3 m4b m4a aac opus flac ogg wav'.split()
 MB = 1024 ** 2
+# Seconds. Bookiro kills the process a little later, which would leave partial files.
+LIMIT = 140
+LONG_LIMIT = 3590
+LONG_JOBS = 'scan backup restore offline acquire'.split()
+DAMAGED = (KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError, EOFError,
+           ET.ParseError, zipfile.BadZipFile, zlib.error)
 
 
 def emit(**data):
-    print(json.dumps(data, ensure_ascii=False), flush=True)
+    print(clean(json.dumps(data, ensure_ascii=False)), flush=True)
 
 
 def bounded(stream, size=16 * MB):
@@ -29,6 +41,37 @@ def bounded(stream, size=16 * MB):
     if len(data) > size:
         raise ValueError("File exceeds reader limit")
     return data
+
+
+def store(target, data):
+    """A job can be killed at any time. Never leave half a picture in the cache."""
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.close()
+            os.replace(tmp.name, target)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def xml(raw):
+    """Strict first, then with the usual mistakes repaired: named entities, bare & and wrong encoding."""
+    data = raw.encode('utf8', 'replace') if isinstance(raw, str) else raw
+    # The parser allows a hundredfold expansion. That is harmless only for small files.
+    if len(data) > 64 * 1024 and b'<!ENTITY' in data.replace(b'\0', b''):
+        raise ValueError('Oversized XML entities')
+    try:
+        return ET.fromstring(raw)
+    except (ET.ParseError, ValueError, LookupError):
+        text = re.sub('[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]', '', decode(data)).strip()
+        own = '<!ENTITY' in text
+
+        def repair(match):
+            name = match[1]
+            if name is None or name in ('amp;', 'lt;', 'gt;', 'quot;', 'apos;'):
+                return match[0]
+            return html5.get(name) or (match[0] if own and name else '&amp;' + name)
+        return ET.fromstring(re.sub(r'<!\[CDATA\[.*?\]\]>|&#\w+;|&(\w+;|)', repair, text, flags=re.S))
 
 
 def natural(name):
@@ -52,6 +95,10 @@ def scan(path, cache=None):
         ext = file.suffix[1:].lower()
         if ext not in BOOKS + AUDIO or file.is_symlink() or not file.is_file():
             continue
+        try:
+            str(file).encode()
+        except UnicodeEncodeError:
+            continue  # Qt can't open a name that isn't UTF-8.
         cover = file.parent / 'cover.jpg'
         rows.append(dict(key=str(file), title=file.stem, author=file.parent.name,
                          kind=1 if ext in AUDIO else 0, ext=ext.upper(),
@@ -61,12 +108,15 @@ def scan(path, cache=None):
         if ext == 'epub' and cache:
             try:
                 rows[-1].update(artwork(file,cache))
-            except (KeyError, ValueError, ET.ParseError, OSError, zipfile.BadZipFile, AttributeError, RuntimeError):
+            except (*DAMAGED, ValueError, OSError, RuntimeError):
                 pass
     return sorted(rows, key=lambda row: natural(row['key']))
 
 
 class Text(HTMLParser):
+    # FB2 has markup inside its titles.
+    RCDATA_CONTENT_ELEMENTS = ()
+
     def __init__(self, illustration=None):
         self.illustration = illustration
         super().__init__()
@@ -94,15 +144,25 @@ class Text(HTMLParser):
 
     def handle_data(self, text):
         if not self.skip:
-            self.blocks.append(text)
+            # These characters stand for illustrations.
+            self.blocks.append(re.sub('[\ue000-\ue1ff]', ' ', text) if self.illustration else text)
 
 
 def decode(raw):
     if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
-        return raw.decode('utf-16')
+        return raw.decode('utf-16', 'replace')
+    if raw.startswith((b'<\0', b'\0<')):
+        return raw.decode('utf-16-le' if raw[0] else 'utf-16-be', 'replace')
     try:
         return raw.decode('utf-8-sig')
     except UnicodeError:
+        named = re.search(rb'(?:encoding|charset)\s*=\s*["\']?([\w.:-]+)', raw[:1024])
+        name = named[1].decode('ascii', 'replace').lower() if named else ''
+        if name not in ('', 'utf-8', 'utf8', 'ascii', 'us-ascii', 'iso-8859-1', 'latin1'):
+            try:
+                return raw.decode(name, 'replace')
+            except (LookupError, ValueError):
+                pass
         return raw.decode('cp1252', 'replace')
 
 
@@ -113,14 +173,23 @@ def plain(raw, illustration=None):
     return re.sub(r'\n\s*\n+', '\n\n', ''.join(parser.blocks)).strip()
 
 
+def tidy(part):
+    """Collapse blanks as the rich text view does, so a character index means the same in both."""
+    return re.sub(r' *\n *', '\n', re.sub(r'[ \t\r\f\v]+', ' ', part)).strip(' ')
+
+
 def epub(path, cache, images):
     with zipfile.ZipFile(path) as archive:
         def get(name):
             with archive.open(posixpath.normpath(name)) as stream:
                 return bounded(stream, 6 * MB)
-        container = ET.fromstring(get('META-INF/container.xml'))
+        container = xml(get('META-INF/container.xml'))
         package = container.find('.//{*}rootfile').attrib['full-path']
-        root = ET.fromstring(get(package))
+        root = xml(get(package))
+        try:
+            locked = {unquote(node.get('URI', '')) for node in xml(get('META-INF/encryption.xml')).findall('.//{*}CipherReference')}
+        except (*DAMAGED, ValueError):
+            locked = set()
         manifest = {node.get('id'): node.get('href') for node in root.findall('.//{*}item')}
         image_bytes = 0
         resolved = {}
@@ -147,11 +216,11 @@ def epub(path, cache, images):
                     return ''
                 target=cache/(hashlib.sha256(data).hexdigest()+suffix)
                 if not target.exists():
-                    target.write_bytes(data)
+                    store(target, data)
                 images.append(target.as_uri())
                 resolved[name]=chr(0xe000+len(images)-1)
                 return resolved[name]
-            except (KeyError,ValueError,RuntimeError,OSError,zipfile.BadZipFile):
+            except (*DAMAGED, ValueError, RuntimeError, OSError):
                 return ''
 
         size = 0
@@ -160,11 +229,77 @@ def epub(path, cache, images):
             if not href:
                 continue
             chapter=posixpath.join(posixpath.dirname(package), unquote(urlsplit(href).path))
-            raw=get(chapter)
+            if posixpath.normpath(chapter) in locked:
+                raise ValueError('This book is protected by DRM')
+            try:
+                raw = get(chapter)
+            except (KeyError, zipfile.BadZipFile, zlib.error, EOFError):
+                continue  # One lost chapter should not hide the others.
             size += len(raw)
             if size > 32 * MB:
                 raise ValueError('EPUB exceeds reader limit')
-            yield plain(raw, illustration)
+            yield chapter, plain(raw, illustration)
+
+
+def contents(path):
+    """The author's table of contents. EPUB 3 has a nav page, older books an NCX."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            def get(name):
+                with archive.open(posixpath.normpath(name)) as stream:
+                    return xml(bounded(stream, 4 * MB))
+            package = get('META-INF/container.xml').find('.//{*}rootfile').attrib['full-path']
+            files = {}
+            root = get(package)
+            spine = root.find('{*}spine')
+            old = spine.get('toc') if spine is not None else None
+            for node in root.findall('.//{*}item'):
+                kind = 'nav' if 'nav' in node.get('properties', '').split() else 'ncx' if node.get('id') == old else node.get('media-type')
+                files.setdefault(kind, posixpath.join(posixpath.dirname(package), unquote(node.get('href', ''))))
+            rows = []
+
+            def add(title, href, level, base):
+                title = ' '.join((title or '').split())
+                try:
+                    link = urlsplit(href or '')
+                except ValueError:
+                    return
+                if title and link.path and not link.scheme and len(rows) < 2000:
+                    target = posixpath.normpath(posixpath.join(posixpath.dirname(base), unquote(link.path)))
+                    rows.append(dict(title=title[:200], level=min(level, 4), href=target))
+
+            def nav(entries, level, base):
+                for entry in entries.findall('{*}li'):
+                    link = entry.find('{*}a')
+                    if link is not None:
+                        add(''.join(link.itertext()), link.get('href'), level, base)
+                    for inner in entry.findall('{*}ol'):
+                        nav(inner, level + 1, base)
+
+            def ncx(node, level, base):
+                for point in node.findall('{*}navPoint'):
+                    target = point.find('{*}content')
+                    add(point.findtext('{*}navLabel/{*}text'), target.get('src') if target is not None else '', level, base)
+                    ncx(point, level + 1, base)
+
+            try:
+                page = get(files['nav']).iter() if 'nav' in files else []
+            except (*DAMAGED, ValueError):
+                page = []  # The older table may still be good.
+            if page:
+                for node in page:
+                    kind = next((v for k, v in node.attrib.items() if k.endswith('}type') or k == 'type'), '')
+                    if str(node.tag).endswith('nav') and 'toc' in kind.split():
+                        for entries in node.findall('{*}ol'):
+                            nav(entries, 0, files['nav'])
+                        break
+            base = files.get('ncx') or files.get('application/x-dtbncx+xml')
+            if not rows and base:
+                for node in get(base).findall('{*}navMap'):
+                    ncx(node, 0, base)
+            return rows
+    except (*DAMAGED, OSError, ValueError, RuntimeError):
+        return []
 
 
 def pages(path, page, cache):
@@ -172,7 +307,7 @@ def pages(path, page, cache):
         return render_pages(path, page, cache)
     # Keep only the last parsed book. Replace atomically across concurrent readers.
     stat = path.stat()
-    key = digest(f'v1:{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}')
+    key = digest(f'v4:{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}')
     target = cache / 'last-epub.json'
     try:
         with target.open('rb') as f:
@@ -196,58 +331,98 @@ def pages(path, page, cache):
     return doc
 
 
+def comic(path, page):
+    """The number of pages and a function that reads the wanted one."""
+    def pick(names):
+        images = sorted((n for n in names if n.lower().endswith(('.png', '.jpg', '.jpeg', '.webp'))
+                         and not n.startswith('__MACOSX/') and not posixpath.basename(n).startswith('.')), key=natural)
+        if not images:
+            raise ValueError('No pictures in this comic')
+        return len(images), images[min(page, len(images) - 1)]
+
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as archive:
+            count, member = pick(archive.namelist())
+
+        def read():
+            with zipfile.ZipFile(path) as archive, archive.open(member) as stream:
+                return bounded(stream, 32 * MB)
+        return count, read
+    env = os.environ | dict(LC_ALL='C.UTF-8')
+    names = subprocess.check_output(['bsdtar', '-tf', path], timeout=15, env=env, stderr=subprocess.DEVNULL)
+    count, member = pick(names.decode(errors='replace').splitlines())
+
+    def read():
+        # bsdtar takes a pattern, and brackets are common in comic names.
+        pattern = re.sub(r'([\\*?\[\]])', r'\\\1', member)
+        with subprocess.Popen(['bsdtar', '-xOf', path, '--', pattern], stdout=subprocess.PIPE, env=env) as proc:
+            try:
+                data = bounded(proc.stdout, 32 * MB)
+            finally:
+                proc.stdout.close()
+        return b'' if proc.returncode else data
+    return count, read
+
+
 def render_pages(path, page, cache):
     ext = path.suffix.lower()
     if ext in ('.pdf', '.cbz', '.cbr'):
         stat = path.stat()
         target = cache / (hashlib.sha256(f'{path}:{stat.st_mtime_ns}:{page}'.encode()).hexdigest() + '.png')
         if ext == '.pdf':
-            import gi
-            gi.require_version('Poppler', '0.18')
-            from gi.repository import Poppler
-            import cairo
-            doc = Poppler.Document.new_from_file(path.as_uri(), None)
+            try:
+                import gi
+                gi.require_version('Poppler', '0.18')
+                from gi.repository import Poppler
+                import cairo
+            except (ImportError, ValueError):
+                raise ValueError('PDF needs python-gobject, python-cairo and poppler-glib') from None
+            try:
+                doc = Poppler.Document.new_from_file(path.as_uri(), None)
+            except gi.repository.GLib.Error:
+                raise ValueError('The PDF is damaged or password protected') from None
             count = doc.get_n_pages()
             item = doc.get_page(min(count - 1, page))
             if not target.exists():
                 w, h = item.get_size()
-                scale = min(2000 / w, 3000 / h)
-                surface = cairo.ImageSurface(cairo.FORMAT_RGB24, int(w * scale), int(h * scale))
+                scale = min(2000 / max(1, w), 3000 / max(1, h))
+                surface = cairo.ImageSurface(cairo.FORMAT_RGB24, max(1, int(w * scale)), max(1, int(h * scale)))
                 ctx = cairo.Context(surface)
                 ctx.set_source_rgb(1, 1, 1)
                 ctx.paint()
                 ctx.scale(scale, scale)
                 item.render(ctx)
-                surface.write_to_png(str(target))
+                png = io.BytesIO()
+                surface.write_to_png(png)
+                store(target, png.getvalue())
         else:
-            names = subprocess.check_output(['bsdtar', '-tf', path], timeout=15).decode().splitlines()
-            images = sorted((n for n in names if n.lower().endswith(('.png','.jpg','.jpeg','.webp'))), key=natural)
-            count = len(images)
-            member = images[min(page, count - 1)]
+            count, read = comic(path, page)
             if not target.exists():
-                with subprocess.Popen(['bsdtar', '-xOf', path, '--', member], stdout=subprocess.PIPE) as proc:
-                    try:
-                        data = bounded(proc.stdout, 32 * MB)
-                    finally:
-                        proc.stdout.close()
-                if proc.returncode or not data.startswith((b'\x89PNG', b'\xff\xd8', b'RIFF')):
+                data = read()
+                if not data.startswith((b'\x89PNG', b'\xff\xd8', b'RIFF')):
                     raise ValueError('Invalid comic image')
-                target.write_bytes(data)
+                store(target, data)
         return dict(image=target.as_uri(), count=count)
     images=[]
+    names=None
     if ext in ('.mobi', '.azw', '.azw3'):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'book.epub'
             subprocess.run(['ebook-convert', path, out], stdout=subprocess.DEVNULL, check=True, timeout=120)
-            sections = list(epub(out,cache,images))
+            sections = [text for _, text in epub(out,cache,images)]
     elif ext == '.epub':
-        sections = list(epub(path,cache,images))
+        chapters = list(epub(path,cache,images))
+        names = [name for name, _ in chapters]
+        sections = [text for _, text in chapters]
     else:
         with path.open('rb') as file:
             raw = bounded(file)
         sections = [plain(raw) if ext in ('.fb2', '.htm', '.html') else decode(raw)]
     chunks = []
-    for section in sections:
+    hrefs = []
+    markup = ext not in ('.txt', '.md', '.markdown')
+    for i, section in enumerate(sections):
+        begin = len(chunks)
         while len(section) > 6000:
             end = max(section.rfind('\n', 3500, 6000), section.rfind(' ', 3500, 6000))
             end = end + 1 if end >= 0 else 6000
@@ -255,33 +430,85 @@ def render_pages(path, page, cache):
             section = section[end:]
         if section.strip():
             chunks.append(section)
+        if markup:
+            chunks[begin:] = [tidy(part) for part in chunks[begin:]]
+        if names:
+            hrefs += [names[i]] * (len(chunks) - begin)
     if not chunks:
         raise ValueError('No readable text')
-    return dict(chunks=chunks, count=len(chunks),images=images)
+    doc = dict(chunks=chunks, count=len(chunks),images=images)
+    return doc | dict(hrefs=hrefs, toc=contents(path)) if names else doc
 
 
 def web(url):
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ('http', 'https') and parts.hostname and not parts.username and parts.port != 0
+    except ValueError:
+        return False
+
+
+def download(url, timeout, accept='*/*'):
+    """Open a web address, also with spaces or letters like å in it. Redirects must stay on the web."""
+    if not web(url):
+        raise ValueError('Expected HTTP or HTTPS')
     parts = urlsplit(url)
-    return parts.scheme in ('http', 'https') and parts.hostname and not parts.username
+    safe = {name: quote(getattr(parts, name), safe=string.punctuation) for name in ('path', 'query')}
+    response = urlopen(Request(parts._replace(fragment='', **safe).geturl(), headers={
+        'User-Agent': 'Bookiro/0.1 (Linux; Podcast Reader)', 'Accept': accept}), timeout=timeout)
+    if not web(response.url):
+        response.close()
+        raise ValueError('Invalid redirect')
+    return response
+
+
+def feed_url(raw):
+    """The Android app's PodcastUrls.normalize."""
+    parts = urlsplit(raw.strip())
+    scheme = parts.scheme.lower()
+    port = '' if parts.port in (None, dict(http=80, https=443).get(scheme)) else f':{parts.port}'
+    return f'{scheme}://{(parts.hostname or "").lower()}{port}{parts.path or "/"}' + ('?' + parts.query if parts.query else '')
+
+
+def episode_id(url, guid, source, seen):
+    """Hash of the Android app's PodcastIdentity. Feed addresses may hold private tokens."""
+    guid = (guid or '').strip()
+    if guid and guid not in seen:
+        seen.add(guid)
+        name = f'guid:{feed_url(url)}|{guid}'
+    else:
+        name = f'url:{feed_url(url)}|{source.strip()}'
+    return 'episode:' + digest(name)
 
 
 def feed(raw, url):
-    root = ET.fromstring(raw)
+    root = xml(raw)
     channel = root.find('{*}channel')
     if channel is None:
         channel = root
-    title = channel.findtext('{*}title') or url
+    title = ' '.join((channel.findtext('{*}title') or '').split()) or url
     rows = []
-    for item in channel.findall('{*}item') + channel.findall('{*}entry'):
+    seen = set()
+    keys = set()
+    # RSS 1.0 keeps its items beside the channel.
+    outside = root.findall('{*}item') if channel is not root else []
+    for item in channel.findall('{*}item') + channel.findall('{*}entry') + outside:
         for link in item:
             if link.tag.split('}')[-1] != 'enclosure' and link.get('rel') != 'enclosure':
                 continue
-            src = link.get('url') or link.get('href') or ''
+            src = (link.get('url') or link.get('href') or '').strip()
             if web(src) and len(src) <= 4096:
                 uid = item.findtext('{*}guid') or item.findtext('{*}id') or src
-                key = hashlib.sha256((url + '\0' + uid).encode()).hexdigest()
-                rows.append(dict(key=key, source=src, title=(item.findtext('{*}title') or title)[:500],
-                                 author=title[:300], kind=2, ext='RSS', feed=url))
+                key = digest(url + '\0' + uid)
+                if key in keys:
+                    key = digest(url + '\0' + src)  # A repeated GUID must not hide an episode.
+                if key in keys:
+                    break
+                keys.add(key)
+                name = ' '.join((item.findtext('{*}title') or '').split()) or title
+                rows.append(dict(key=key, source=src, title=name[:500],
+                                 author=title[:300], kind=2, ext='RSS', feed=url,
+                                 sync=episode_id(url, item.findtext('{*}guid') or item.findtext('{*}id'), src, seen)))
                 break
         if len(rows) >= 1000:
             break
@@ -320,16 +547,16 @@ def artwork(file, cache):
         def read(name, limit=MB):
             with z.open(posixpath.normpath(name)) as part:
                 return bounded(part, limit)
-        root = ET.fromstring(read('META-INF/container.xml'))
+        root = xml(read('META-INF/container.xml'))
         opf = root.find('.//{*}rootfile').attrib['full-path']
-        package = ET.fromstring(read(opf))
+        package = xml(read(opf))
         meta = package.find('{*}metadata')
         if meta is None:
             return {}
         info = {}
         for field, tag in [('author','creator'),('title','title')]:
             value = meta.findtext('{*}'+tag)
-            if value:
+            if value and value.strip():
                 info[field] = value.strip()[:300]
         cover_id = next((m.get('content') for m in meta.findall('{*}meta') if m.get('name') == 'cover'), 'cover')
         for item in package.findall('.//{*}item'):
@@ -337,10 +564,13 @@ def artwork(file, cache):
                 continue
             target = cache / (digest(str(file)+str(file.stat().st_mtime_ns))+'.jpg')
             if not target.exists():
-                data = read(posixpath.join(posixpath.dirname(opf),unquote(item.get('href'))), 8*MB)
+                try:
+                    data = read(posixpath.join(posixpath.dirname(opf),unquote(item.get('href'))), 8*MB)
+                except (*DAMAGED, ValueError, RuntimeError):
+                    continue  # Keep the title and author.
                 if not data.startswith((b'\xff\xd8',b'\x89PNG',b'RIFF')):
                     continue
-                target.write_bytes(data)
+                store(target, data)
             info['cover'] = target.as_uri()
             break
         return info
@@ -356,17 +586,15 @@ def discover(term):
 
 
 def fetch(url, target):
-    if not web(url):
-        raise ValueError('Expected HTTP or HTTPS')
     target.parent.mkdir(parents=True, exist_ok=True)
-    with urlopen(url, timeout=20) as response, tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as tmp:
+    with download(url, 20) as response, tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as tmp:
         try:
-            if not web(response.url):
-                raise ValueError('Invalid redirect')
             while part := response.read(256*1024):
                 if tmp.tell()+len(part)>2*1024*MB:
                     raise ValueError('File too large')
                 tmp.write(part)
+            if response.length:
+                raise ValueError('The connection was lost')
             tmp.flush()
             os.replace(tmp.name,target)
         finally:
@@ -375,16 +603,17 @@ def fetch(url, target):
 
 def catalog(url):
     from urllib.parse import urljoin
-    if not web(url):
-        raise ValueError('Expected HTTP or HTTPS')
-    with urlopen(url,timeout=15) as response:
-        root = ET.fromstring(bounded(response, 5*MB))
+    with download(url, 15) as response:
+        root = xml(bounded(response, 5*MB))
         base = response.url
     links = []
     for entry in root.findall('{*}entry')[:500] + [root]:
         title = entry.findtext('{*}title') or 'Book'
         for node in entry.findall('{*}link'):
-            href = urljoin(base,node.get('href',''))
+            try:
+                href = urljoin(base,node.get('href','').strip())
+            except ValueError:
+                continue
             rel = node.get('rel','')
             mime = node.get('type','').split(';')[0]
             ext = {'application/epub+zip':'epub','application/pdf':'pdf','application/x-mobipocket-ebook':'mobi'}.get(mime)
@@ -410,7 +639,8 @@ def remote(entry, root, cache):
         raise ValueError('Enter a direct book or audio file URL')
     folder = root / 'Sources' / digest(url)[:16]
     folder.mkdir(parents=True,exist_ok=True)
-    args = ['curl','-q','--fail','--silent','--show-error','--globoff','--max-time','135','--connect-timeout','15','--max-filesize',str(4*1024*MB)]
+    # An unfollowed redirect would be saved as if it were the book.
+    args = ['curl','-q','--fail','--location','--max-redirs','5','--proto-redir','=https' if parts.scheme=='https' else '=http,https','--silent','--show-error','--globoff','--max-time','135','--connect-timeout','15','--max-filesize',str(4*1024*MB)]
     config = b''
     if entry.get('user'):
         if parts.scheme in ('http','ftp'):
@@ -441,7 +671,8 @@ def services():
         scheme = {'_smb._tcp':'smb','_sftp-ssh._tcp':'sftp','_ftp._tcp':'ftp','_webdav._tcp':'http','_webdavs._tcp':'https','_calibre._tcp':'http'}.get(fields[4])
         if scheme:
             url = f'{scheme}://{fields[7]}:{fields[8]}/'
-            found.append(dict(title=fields[3]+' · '+url, link=url))
+            name = re.sub(r'\\(\d{3}|.)', lambda m: chr(int(m[1])) if len(m[1]) == 3 else m[1], fields[3])
+            found.append(dict(title=name+' · '+url, link=url))
     return found[:100]
 
 
@@ -449,6 +680,9 @@ def android_index(z):
     import sqlite3
     with z.open('db/shelf.db') as stream:
         data = bounded(stream, 128*MB)
+    if data[18:20] == b'\2\2':
+        # Android leaves the write-ahead mark, which an in-memory database can't open.
+        data = data[:18] + b'\1\1' + data[20:]
     db = sqlite3.connect(':memory:')
     try:
         db.deserialize(data)
@@ -482,7 +716,7 @@ def backup(src):
     target = Path(job['path'])
     with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as tmp:
         try:
-            with zipfile.ZipFile(tmp,'w',allowZip64=True) as z:
+            with zipfile.ZipFile(tmp,'w',allowZip64=True,strict_timestamps=False) as z:
                 index = {}
                 episodes = []
                 for i,row in enumerate(job['rows']):
@@ -497,17 +731,24 @@ def backup(src):
                     index[name]=dict(title=row['title'],author=row['author'],state=row['state'])
                 z.writestr('manifest.json',json.dumps(dict(format='bookiro.linux',formatVersion=1,index=index,episodes=episodes)))
             tmp.flush()
-            os.link(tmp.name,target)
+            try:
+                os.link(tmp.name,target)
+            except FileExistsError:
+                raise
+            except OSError:
+                # USB sticks and many network folders have no hard links.
+                target.open('xb').close()
+                os.replace(tmp.name,target)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
 
 
-def restore(path,root):
+def restore(path,root,cache=None):
     import shutil
     root.mkdir(parents=True,exist_ok=True)
     with zipfile.ZipFile(path) as z, tempfile.TemporaryDirectory(dir=root) as temp:
         with z.open('manifest.json') as stream:
-            manifest=json.loads(bounded(stream,16*MB))
+            manifest=json.loads(bounded(stream,64*MB))
         if manifest.get('formatVersion')!=1 or manifest.get('format') not in ('bookiro.backup','bookiro.linux'):
             raise ValueError('Unsupported backup')
         android=manifest['format']=='bookiro.backup'
@@ -525,7 +766,7 @@ def restore(path,root):
             folder.mkdir()
             with z.open(f) as stream,(folder/name).open('xb') as out:
                 shutil.copyfileobj(stream,out,MB)
-            item=scan(folder/name)[0]
+            item=scan(folder/name,cache)[0]
             item['key']=str(final/str(i)/name)
             meta=index.get(f.filename,{})
             item.update(title=meta.get('title') or item['title'],author=meta.get('author') or '',state=meta.get('state',{}))
@@ -534,17 +775,220 @@ def restore(path,root):
             for entry in manifest['episodes']:
                 if not web(entry['source']) or not web(entry['feed']) or not re.fullmatch('[a-f0-9]{64}',entry['key']):
                     raise ValueError('Invalid episode')
-                result.append({k:entry[k] for k in ('key','source','feed','title','author','state')}|dict(kind=2,ext='RSS'))
+                result.append({k:entry[k] for k in ('key','source','feed','title','author','state','sync') if k in entry}|dict(kind=2,ext='RSS'))
+                if not named(entry.get('sync')):
+                    result[-1].pop('sync',None)
         if not result:
             raise ValueError('No supported media in backup')
         for item in result:
             state=item.pop('state')
             marks=[]
             for m in state.get('marks',[])[:10000]:
-                marks.append(dict(page=max(0,int(m['page'])),offset=max(0,min(1,float(m['offset']))),start=max(0,int(m['start'])),end=max(0,int(m['end'])),label=str(m['label'])[:240]))
+                extra=anchored(m)
+                marks.append(extra|dict(page=max(-1 if extra else 0,int(m['page'])),offset=max(0,min(1,float(m['offset']))),start=max(0,int(m['start'])),end=max(0,int(m['end'])),label=str(m['label'])[:240]))
             item['restored']=dict(page=max(0,int(state.get('page',0))),audio=max(0,int(state.get('audio',0))),offset=max(0,min(1,float(state.get('offset',0)))),marks=json.dumps(marks))
+            cues=sorted({max(0,int(ms)) for ms in state.get('cues',[])[:10000]})
+            if cues:
+                item['restored']['cue']=json.dumps(cues)
         dest.rename(final)
         return result
+
+
+def named(name):
+    return isinstance(name, str) and re.fullmatch('(file|episode):[a-f0-9]{64}', name)
+
+
+def anchored(mark):
+    """What sync knows a mark by. A mark on page -1 waits for its book to be opened and has only this."""
+    try:
+        return dict(id=clean(mark['id'])[:200], updated=checked_time(mark['updated'], int(time.time() * 1000)),
+                    locator=checked_locator(mark['locator']))
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return {}
+
+
+def file_id(path, known):
+    """Name a file by its size and both ends, so renames and other folders don't matter."""
+    stat = path.stat()
+    stamp = f'{stat.st_size}:{stat.st_mtime_ns}'
+    if known.get(str(path), ['', ''])[0] != stamp:
+        with path.open('rb') as file:
+            data = file.read(128 * 1024)
+            if stat.st_size > 128 * 1024:
+                data = data[:64 * 1024]
+                file.seek(-64 * 1024, os.SEEK_END)
+                data += file.read(64 * 1024)
+        known[str(path)] = [stamp, 'file:' + hashlib.sha256(f'{stat.st_size}\n'.encode() + data).hexdigest()]
+    return known[str(path)][1]
+
+
+def clean(value):
+    # Half an emoji is valid JSON but can't be written as UTF-8.
+    return str(value).encode('utf8', 'replace').decode()
+
+
+def whole(value):
+    value = max(0, int(value))
+    if value > 2 ** 53:
+        raise ValueError('Invalid number')
+    return value
+
+
+def fraction(value):
+    value = float(value)
+    if not 0 <= value <= 1:
+        raise ValueError('Invalid fraction')
+    return value
+
+
+def checked_time(value, now):
+    # A clock far ahead would otherwise win every later comparison.
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < now + 24 * 3600 * 1000:
+        raise ValueError('Invalid time')
+    return value
+
+
+def checked_locator(value):
+    result = {}
+    for name in ('href', 'type', 'title'):
+        if value.get(name):
+            result[name] = clean(value[name])[:2048]
+    places = value.get('locations') or {}
+    result['locations'] = {k: fraction(places[k]) for k in ('progression', 'totalProgression') if places.get(k) is not None}
+    if places.get('position') is not None:
+        result['locations']['position'] = max(1, whole(places['position']))
+    words = value.get('text') or {}
+    result['text'] = {k: clean(words[k])[:4000] for k in ('before', 'highlight', 'after') if words.get(k)}
+    if not result['locations'] and not result.get('href'):
+        raise ValueError('Empty locator')
+    return result
+
+
+def checked_place(value, now):
+    result = dict(updated=checked_time(value['updated'], now))
+    if value.get('locator'):
+        result['locator'] = checked_locator(value['locator'])
+    else:
+        result.update(ms=whole(value['ms']), finished=value.get('finished') is True)
+        if value.get('duration'):
+            result['duration'] = whole(value['duration'])
+    return result
+
+
+def checked_mark(value, now):
+    if value.get('deleted') is True:
+        return dict(updated=checked_time(value['updated'], now), deleted=True)
+    kind = value['kind']
+    if kind not in ('bookmark', 'highlight'):
+        raise ValueError('Invalid mark')
+    result = checked_place(value, now)
+    result.pop('finished', None)
+    return result | dict(kind=kind, label=clean(value.get('label') or '')[:240])
+
+
+def checked_state(value, now):
+    """Keep what is valid. One bad entry never discards the rest of the file."""
+    state = dict(marks={})
+    try:
+        state['position'] = checked_place(value['position'], now)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        pass
+    marks = value.get('marks') if isinstance(value, dict) else None
+    for name, mark in list(marks.items())[:10000] if isinstance(marks, dict) else []:
+        try:
+            state['marks'][clean(name)[:200]] = checked_mark(mark, now)
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            pass
+    return state
+
+
+def latest(a, b):
+    """The last change wins. Equal times pick the same side on every device."""
+    def rank(value):
+        places = value.get('locator', {}).get('locations', {})
+        return (value['updated'], value.get('deleted', False), value.get('finished', False),
+                value.get('ms', 0), places.get('totalProgression', 0), json.dumps(value, sort_keys=True))
+    return a if rank(a) >= rank(b) else b
+
+
+def merge(into, state):
+    if 'position' in state:
+        into['position'] = latest(into['position'], state['position']) if 'position' in into else state['position']
+    for name, mark in state['marks'].items():
+        into['marks'][name] = latest(into['marks'][name], mark) if name in into['marks'] else mark
+
+
+def replace(target, data):
+    with tempfile.NamedTemporaryFile('w', encoding='utf8', dir=target.parent, prefix='.bookiro-', delete=False) as tmp:
+        try:
+            json.dump(data, tmp, ensure_ascii=False, sort_keys=True)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(tmp.name, target)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def sync(job, cache):
+    """Merge every device's file in the folder with this library. Write only our own. See SYNC.md."""
+    folder = Path(job['folder'])
+    if not folder.is_dir():
+        raise ValueError('Sync folder is unavailable')
+    if not re.fullmatch('[a-z0-9]{8,40}', job['device']):
+        raise ValueError('Invalid device')
+    now = int(time.time() * 1000)
+    own = folder / f'bookiro-sync-{job["device"]}.json'
+    merged = {}
+    previous = None
+    files = sorted(folder.glob('bookiro-sync-*.json'), key=lambda file: (file != own, file.name))
+    skipped = max(0, len(files) - 200)
+    for file in files[:200]:
+        try:
+            if file.is_symlink():
+                raise ValueError('Not a regular file')
+            with file.open('rb') as stream:
+                data = json.loads(bounded(stream, 32 * MB))
+            if data['format'] != 'bookiro.sync' or data['version'] != 1:
+                raise ValueError('Unsupported sync file')
+            items = data['items'].items()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            skipped += 1
+            continue
+        if file == own:
+            previous = data
+        for name, value in items:
+            if named(name):
+                merge(merged.setdefault(name, dict(marks={})), checked_state(value, now))
+    names = cache / 'identities.json'
+    try:
+        known = {k: v for k, v in json.loads(names.read_text()).items() if len(v) == 2 and named(v[1])}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        known = {}
+    before = json.dumps(known)
+    local = []
+    for row in job['rows']:
+        try:
+            name = row.get('sync') if row['kind'] == 2 else file_id(Path(row['key']), known)
+        except OSError:
+            continue
+        if named(name):
+            state = checked_state(row, now)
+            local.append((row['key'], name, state))
+            merge(merged.setdefault(name, dict(marks={})), state)
+    if json.dumps(known) != before:
+        replace(names, known)
+    changes = []
+    for key, name, state in local:
+        result = merged[name]
+        change = {part: result[part] for part in ('position', 'marks') if part in result and result[part] != state.get(part)}
+        if change:
+            changes.append(dict(key=key, **change))
+    data = dict(format='bookiro.sync', version=1, device=job['device'],
+                items={k: v for k, v in merged.items() if v['marks'] or 'position' in v})
+    if data != previous:
+        replace(own, data)
+    return dict(synced=changes, skipped=skipped)
 
 
 def main(job):
@@ -557,11 +1001,23 @@ def main(job):
         if not result:
             raise ValueError('No supported files')
         emit(rows=result)
+    elif op == 'sync':
+        # Background work, so a missing folder is a status and not an alert.
+        try:
+            emit(**sync(json.loads(src), cache))
+        except (OSError, ValueError) as error:
+            emit(synced=[], problem=explain(error))
     elif op == 'backup':
         backup(src)
         emit(saved=True)
     elif op == 'restore':
-        emit(rows=restore(path,Path(job['downloads'])))
+        try:
+            rows = restore(path,Path(job['downloads']),cache)
+        except ValueError as error:
+            if 'invalid literal' in str(error) or 'could not convert' in str(error):
+                raise ValueError('The backup is damaged') from None
+            raise
+        emit(rows=rows)
     elif op == 'remote':
         emit(rows=remote(json.loads(src),Path(job['downloads']),cache))
     elif op == 'services':
@@ -574,7 +1030,8 @@ def main(job):
         entry = json.loads(src)
         if entry['ext'] not in BOOKS:
             raise ValueError('Invalid format')
-        name = re.sub(r'[^\w -]','_',entry['title'])[:90]
+        # A file name holds 255 bytes, and one letter can take four.
+        name = re.sub(r'[^\w -]','_',entry['title'])[:90].encode()[:200].decode(errors='ignore')
         target = Path(job['downloads']) / 'Calibre' / digest(entry['link'])[:16] / (name+'.'+entry['ext'])
         fetch(entry['link'],target)
         emit(rows=scan(target, cache))
@@ -588,27 +1045,31 @@ def main(job):
         entry = json.loads(src)
         url = 'https://openlibrary.org/search.json?' + urlencode(dict(title=entry['title'][:220],fields='cover_i',limit=1))
         with urlopen(url,timeout=12) as response:
-            cover = int(json.loads(bounded(response,MB))['docs'][0]['cover_i'])
+            found = json.loads(bounded(response,MB)).get('docs') or [{}]
+        if not found[0].get('cover_i'):
+            raise ValueError('No cover found')
+        cover = int(found[0]['cover_i'])
         target = cache / ('openlibrary-'+str(cover)+'.jpg')
         with urlopen(f'https://covers.openlibrary.org/b/id/{cover}-M.jpg',timeout=12) as response:
             data = bounded(response,4*MB)
         if not data.startswith(b'\xff\xd8'):
             raise ValueError('No JPEG cover')
-        target.write_bytes(data)
+        store(target, data)
         entry['cover'] = target.as_uri()
         emit(rows=[entry])
     elif op == 'read':
         emit(**pages(path, job['page'], cache))
     elif op == 'feed' and web(src):
-        with urlopen(Request(src,headers={"User-Agent":"Bookiro/0.1 (Linux; Podcast Reader)", "Accept":"application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.2"}), timeout=15) as response:
-            if not web(response.url):
-                raise ValueError('Invalid redirect')
+        with download(src, 15, 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.2') as response:
             emit(rows=feed(bounded(response, 8 * MB), src))
     elif op == 'torrent':
         emit(rows=torrent(src, Path(job['downloads']) / hashlib.sha256(src.encode()).hexdigest()[:16]))
     elif op == 'chapters':
-        result = subprocess.check_output(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
-                                          '-show_chapters', '-of', 'json', src], timeout=12)
+        try:
+            result = subprocess.check_output(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
+                                              '-show_chapters', '-of', 'json', src], timeout=12, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            result = b'{}'  # Chapters are a bonus. The player reports a file it can't play.
         art = ''
         target = cache / (digest(src+str(path.stat().st_mtime_ns))+'.jpg')
         if not target.exists():
@@ -617,19 +1078,55 @@ def main(job):
                     '-i',src,'-map','0:v:0','-frames:v','1','-vf','scale=480:-2','-f','image2pipe',
                     '-vcodec','mjpeg','-'],capture_output=True,timeout=6)
                 if picture.returncode==0 and picture.stdout.startswith(b'\xff\xd8'):
-                    target.write_bytes(picture.stdout)
+                    store(target, picture.stdout)
             except (OSError,subprocess.TimeoutExpired):
                 pass
         if target.exists():
             art = target.as_uri()
         emit(art=art,chapters=[dict(ms=int(float(c['start_time'])*1000), name=c.get('tags', {}).get('title', str(i+1)))
-                       for i, c in enumerate(json.loads(result)['chapters'])])
+                       for i, c in enumerate(json.loads(result).get('chapters', []))])
     else:
         raise ValueError('Invalid source')
 
 
+def explain(error):
+    """One sentence for the reader instead of Python's own words."""
+    packages = dict(bsdtar='libarchive', curl='curl', ffprobe='FFmpeg', libtorrent='libtorrent-rasterbar')
+    packages |= {'ebook-convert': 'Calibre', 'avahi-browse': 'Avahi'}
+    if isinstance(error, (FileNotFoundError, ImportError)):
+        missing = str(getattr(error, 'filename', None) or getattr(error, 'name', None) or '')
+        if missing in packages:
+            return f'Install {packages[missing]} to use this'
+    if isinstance(error, subprocess.SubprocessError):
+        tool = str(error.cmd[0])
+        if isinstance(error, subprocess.TimeoutExpired):
+            return f'{tool} took too long'
+        return f'{tool} could not read this file. It may be damaged or protected'
+    if isinstance(error, (*DAMAGED, json.JSONDecodeError, UnicodeError)):
+        return 'The file or response is damaged or not supported'
+    if isinstance(error, URLError) and not isinstance(error, HTTPError):
+        error = error.reason
+    if isinstance(error, OSError) and error.strerror and not isinstance(error, HTTPError):
+        return error.strerror + (f': {Path(os.fsdecode(error.filename)).name}' if isinstance(error.filename, (str, bytes)) else '')
+    return clean(error)[:300] or type(error).__name__
+
+
+class Expired(BaseException):
+    """Not an Exception, so no handler for a bad file can swallow it."""
+
+
+def expire(*_):
+    raise Expired
+
+
 if __name__ == '__main__':
     try:
-        main(json.load(sys.stdin))
+        job = json.load(sys.stdin)
+        if job['op'] != 'torrent':
+            signal.signal(signal.SIGALRM, expire)
+            signal.alarm(LONG_LIMIT if job['op'] in LONG_JOBS else LIMIT)
+        main(job)
+    except Expired:
+        emit(error='This took too long and was stopped')
     except Exception as error:
-        emit(error=str(error)[:300] or type(error).__name__)
+        emit(error=explain(error))
