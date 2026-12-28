@@ -4,7 +4,9 @@ import QtQuick.Controls.Material
 import QtQuick.Layouts
 import QtQuick.Dialogs as Pick
 import QtMultimedia
+import Bookiro.Playback
 import "locator.js" as Locator
+import "reasons.js" as Reasons
 
 ApplicationWindow {
     id: win
@@ -25,11 +27,12 @@ ApplicationWindow {
     readonly property color lime: desktopColors ? theme.accent : "#bef93f"
     readonly property color ink: desktopColors ? theme.foreground : "#e4e4e4"
     readonly property color line: Qt.alpha(ink, 0.15)
-    readonly property color dim: Qt.alpha(ink, 0.68)
+    readonly property color faint: Qt.alpha(ink, 0.68)
     property bool compact: false
     // One interface in three layouts. Narrow windows and the panel use the
     // bottom bar, laptops and half screens an icon rail, large ones a sidebar.
-    readonly property bool narrow: stage.width < 690
+    // The width is 0 until the window is laid out, which says nothing yet.
+    readonly property bool narrow: stage.width > 0 && stage.width < 690
     readonly property bool wide: stage.width >= 1080
     // Hover reveals secondary buttons. A finger can't hover, so once the
     // screen has been touched they stay visible.
@@ -39,8 +42,15 @@ ApplicationWindow {
     property bool home: true
     property bool settingsOpen: false
     property var activity: JSON.parse(backend.get("recent", "[]"))
+    // Copied once: every look into backend.library converts its rows again.
+    readonly property var library: Array.from(backend.library)
+    readonly property var kinds: [0, 1, 2].map(k => {
+        const rows = library.filter(r => r.kind === k);
+        // The newest episode first, whichever show was fetched last.
+        return k === 2 && rows.some(r => r.date) ? rows.sort((a, b) => (b.date || 0) - (a.date || 0)) : rows;
+    })
     readonly property var historyRows: {
-        let source = backend.library;
+        let source = library;
         return activity.map(key => source.find(row => row.key === key)).filter(x => !!x);
     }
     function visit(index) {
@@ -49,6 +59,7 @@ ApplicationWindow {
         if (book)
             back();
         dash.contentY = 0;
+        shelf.keep();
         home = index === 3;
         settingsOpen = index === 4;
         if (index < 3)
@@ -65,9 +76,9 @@ ApplicationWindow {
         syncNow(true);
         backend.flush();
     }
-    function dismiss() {
+    function hidePanel() {
         storePosition();
-        pocket.hide();
+        placer.close();
         if (!track && !transfer)
             Qt.quit();
     }
@@ -75,60 +86,85 @@ ApplicationWindow {
         // MPRIS Raise should neither toggle a visible panel nor change modes.
         if (compact && !pocket.visible) {
             present(true);
-            return;
+        } else if (compact) {
+            placer.front(false);
+        } else {
+            win.show();
+            win.requestActivate();
         }
-        const current = compact ? pocket : win;
-        if (!compact)
-            current.show();
-        current.requestActivate();
     }
     function present(small) {
         if (small && compact && pocket.visible) {
-            dismiss();
+            placer.front(true);
             return;
         }
         if (book && doc.chunks && !restore.running)
             preserveLine();
         compact = small;
         if (small) {
-            if (!pocket.configured) {
-                backend.configurePanel(pocket);
-                pocket.configured = true;
-            }
-            pocket.show();
+            placer.open();
             if (Qt.platform.pluginName !== "wayland")
                 pocket.requestActivate();
             win.hide();
             if (!book && !track && home && !settingsOpen) {
-                const lastBook = backend.library.find(r => r.kind === 0 && r.key === backend.get("lastBook", ""));
+                const lastBook = kinds[0].find(r => r.key === backend.get("lastBook", ""));
                 if (lastBook)
-                    openItem(lastBook);
+                    openFrom(lastBook, false);
             }
         } else {
             win.show();
-            pocket.hide();
+            placer.close();
             win.requestActivate();
         }
         stage.forceActiveFocus();
         Qt.callLater(() => {
             if (book)
-                view.forceActiveFocus();
+                focusText();
+            else if (!home && !settingsOpen)
+                shelf.forceActiveFocus();
         });
     }
     ApplicationWindow {
         id: pocket
         objectName: "pocket"
-        property bool configured: false
         transientParent: null
-        flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        flags: Qt.Tool | Qt.FramelessWindowHint
         title: "Bookiro"
         color: win.color
         Material.theme: win.Material.theme
         Material.accent: win.lime
         Material.background: win.color
         Material.foreground: win.ink
-        // Layer-shell focus is transient. Only explicit actions dismiss the panel.
-        onClosing: storePosition()
+        // Closing the only window would end the app, and what it plays. When the app
+        // is to end, the panel is hidden before it is asked.
+        onClosing: close => {
+            if (!pocket.visible)
+                return;
+            close.accepted = false;
+            storePosition();
+            placer.close();
+        }
+        PanelFrame {
+            // Beside the overlay, not below it.
+            parent: {
+                let top = pocket.contentItem;
+                while (top.parent)
+                    top = top.parent;
+                return top;
+            }
+            anchors.fill: parent
+            visible: compact
+            mover: placer
+            ink: win.faint
+        }
+    }
+    Panel {
+        id: placer
+        objectName: "placer"
+        window: pocket
+        onDismissed: hidePanel()
+        places: backend.get("panelPlaces", {})
+        onPlacesChanged: backend.save("panelPlaces", places)
     }
     property int tab: Number(backend.get("tab", 0))
     property var book: null
@@ -137,11 +173,49 @@ ApplicationWindow {
         preserveLine();
         readingOnly = !readingOnly;
     }
+    // Text as a book with pages to turn, or as one long page to scroll.
+    property int bookMode: Number(backend.get("bookMode", 1))
+    onBookModeChanged: backend.save("bookMode", bookMode)
+    readonly property bool paged: bookMode === 1 && !!doc.chunks
+    readonly property var reader: leaves.item
+    // Pictures of pages are not bound.
+    function binds(row) {
+        return bookMode === 1 && !!row && !/^(pdf|cbz|cbr)$/i.test(row.ext);
+    }
+    readonly property bool selecting: paged ? !!reader && !!reader.selectedText.length : body.selectedText.length > 0
+    property var leftAt: null
+    function readAs(mode) {
+        if (mode === bookMode)
+            return;
+        const text = !!doc.chunks && !restore.running;
+        let at = text ? readingAnchor() : 0;
+        // Straight back to the book, it is on the page it was on.
+        if (leftAt && leftAt.page === page && leftAt.y === view.contentY && !paged)
+            at = leftAt.letter;
+        leftAt = paged ? { page: page, letter: at, y: -1 } : null;
+        if (text)
+            stampReading();
+        bookMode = mode;
+        if (!text)
+            return;
+        rebase = true;
+        anchorChar = at;
+        restore.fraction = 0;
+        restore.restart();
+        focusText();
+    }
+    function focusText() {
+        bookMode === 1 && !doc.image ? leaves.forceActiveFocus() : view.forceActiveFocus();
+    }
+    // Left turns forward in a book that is read from right to left.
+    function steer(dir) {
+        scroll(paged && reader && reader.rtl ? -dir : dir);
+    }
     property string cachedKey: ""
     property var cachedDoc: ({})
     property var doc: ({})
     property int page: 0
-    property int size: Number(backend.get("font", 22))
+    property int typeSize: Number(backend.get("font", 22))
     property int paper: Number(backend.get("paper", 0))
     readonly property var papers: [{ back: theme.background, ink: theme.foreground }, { back: "#f6ead0", ink: "#392e20" }, { back: "#fafafa", ink: "#222222" }, { back: "#181a1e", ink: "#e4e4e4" }]
     property real leading: Number(backend.get("leading", 1.45))
@@ -149,8 +223,39 @@ ApplicationWindow {
     property var track: null
     property var chapters: []
     property int resumeMs: -1
-    property int sleepMinutes: 0
+    // Minutes asked for, or -1 for the end of the chapter.
+    property int sleepPick: 0
+    // How many ends to hear, and the time left in ms. -1 is not known yet.
+    property int sleepEnds: 0
+    property real sleepLeft: 0
+    property bool sleepBeyond: false
+    property real fade: 1
+    // The file a night's sleep came before.
+    property var afterSleep: null
+    onChaptersChanged: sleep.aim()
     property string message: ""
+    // What a batch of jobs has brought so far. -1 is nothing to tell.
+    property int gained: -1
+    property int found: 0
+    property bool stumbled: false
+    property bool refreshing: false
+    readonly property string busy: {
+        const op = backend.working[backend.working.length - 1];
+        if (!op)
+            return "";
+        if (op === "scan")
+            return found ? qsTr("Importing… %1").arg(found) : qsTr("Importing…");
+        if (op === "feed")
+            return qsTr("Refreshing…");
+        if (op === "lookups")
+            return looking ? qsTr("Looking up %1 of %2").arg(looking.found).arg(looking.total) : qsTr("Searching…");
+        if (op === "lookup")
+            return qsTr("Searching…");
+        return ["offline", "acquire", "remote"].includes(op) ? qsTr("Downloading…") : qsTr("One moment…");
+    }
+    // The speed is a habit, so it lasts.
+    property real pace: Math.max(0.5, Math.min(3, Number(backend.get("pace", 1)) || 1))
+    onPaceChanged: backend.save("pace", pace)
     property string transfer: ""
     property var pending: JSON.parse(backend.get("torrents", "[]"))
     function queueTorrent(src) {
@@ -160,11 +265,25 @@ ApplicationWindow {
         if (!transfer)
             runNext();
     }
+    // Those that came to nothing since the start. They wait behind the others.
+    property var tired: []
     function runNext() {
         if (!pending.length)
             return;
+        const next = Math.max(0, pending.findIndex(src => !tired.includes(src)));
+        if (next) {
+            pending = [pending[next]].concat(pending.filter((src, i) => i !== next));
+            backend.save("torrents", JSON.stringify(pending));
+        }
+        tired = tired.filter(src => src !== pending[0]);
         transfer = "…";
         backend.run("torrent", pending[0], 0);
+    }
+    // One that failed must not keep the others waiting. That it ended and that it
+    // failed are told in either order.
+    function passOn() {
+        if (!transfer && tired.includes(pending[0]) && pending.some(src => !tired.includes(src)))
+            nextJob.restart();
     }
     function forgetTransfer() {
         pending = pending.slice(1);
@@ -188,19 +307,22 @@ ApplicationWindow {
             return;
         }
         preserveLine();
-        size = Math.max(14, Math.min(46, size + delta));
+        typeSize = Math.max(14, Math.min(46, typeSize + delta));
     }
     // The first letter in view, kept while the text is laid out anew.
     property int held: 0
     property real heldWidth: 0
     function hold() {
-        if (doc.chunks && view.width === heldWidth && !restore.running)
+        if (!paged && doc.chunks && view.width === heldWidth && !restore.running)
             held = readingAnchor();
     }
     function preserveLine() {
         if (!doc.chunks || restore.running)
             return;
         stampReading();
+        // A book keeps the place itself.
+        if (paged)
+            return;
         rebase = true;
         anchorChar = held;
         restore.fraction = view.contentY / Math.max(1, view.contentHeight);
@@ -208,24 +330,197 @@ ApplicationWindow {
     }
     onTypefaceChanged: backend.save("typeface", typeface)
     onJumpChanged: backend.save("skip", jump)
+    // Newest, title, creator, last opened.
+    property int order: Number(backend.get("order", 0))
+    onOrderChanged: backend.save("order", order)
+    property bool hideDone: Number(backend.get("hideDone", 0)) === 1
+    onHideDoneChanged: backend.save("hideDone", hideDone ? 1 : 0)
+    // Episodes are told apart by their words, not by a picture they share.
+    readonly property bool tiled: grid && tab !== 2
+    readonly property string term: search.text.trim().toLowerCase()
+    function matches(row) {
+        return (row.title + " " + row.author).toLowerCase().includes(term);
+    }
     property var items: {
-        let term = search.text.toLowerCase();
-        let subset = backend.library.filter(r => r.kind === tab && (tab !== 2 || !onlyFeed || r.feed === onlyFeed) && (r.title + " " + r.author).toLowerCase().includes(term));
-        if (sorter.currentIndex === 1)
+        // A search looks at everything, also what is finished.
+        const subset = kinds[tab].filter(r => (tab !== 2 || !onlyFeed || r.feed === onlyFeed) && (term ? matches(r) : !hideDone || !finished(r)));
+        if (order === 1)
             subset.sort((a, b) => a.title.localeCompare(b.title));
-        if (sorter.currentIndex === 2)
+        if (order === 2)
             subset.sort((a, b) => a.author.localeCompare(b.author));
+        if (order === 3) {
+            const place = new Map(activity.map((key, i) => [key, i - activity.length]));
+            subset.sort((a, b) => (place.get(a.key) || 0) - (place.get(b.key) || 0));
+        }
         return subset;
     }
+    // What the same search would find on the other shelves.
+    readonly property var elsewhere: !term ? [] : [0, 1, 2].filter(k => k !== tab).map(k => ({ kind: k, count: kinds[k].filter(matches).length })).filter(hit => hit.count)
     function notify(s) {
         message = s;
+        offerUndo = false;
+        offerMore = false;
         hide.restart();
+    }
+    // The last thing taken away or ticked off, and how to get it back.
+    property var lastChange: null
+    property bool offerUndo: false
+    property bool offerMore: false
+    function regret(words, how) {
+        notify(words);
+        lastChange = how;
+        offerUndo = true;
+    }
+    function takeBack() {
+        const how = lastChange;
+        lastChange = null;
+        message = "";
+        if (how)
+            how();
+    }
+    function forget(rows, words) {
+        if (!rows.length)
+            return;
+        const keys = rows.map(row => row.key);
+        if (track && keys.includes(track.key))
+            closePlayer();
+        const taken = backend.take(keys);
+        regret(words, () => backend.putBack(taken));
+    }
+    // Titles and covers from the web. Only when someone asks, or has said always.
+    property bool lookOnline: Number(backend.get("lookOnline", 0)) === 1
+    onLookOnlineChanged: backend.save("lookOnline", lookOnline ? 1 : 0)
+    readonly property string country: Qt.locale().name.split("_")[1] || ""
+    property var looking: null
+    property var renewing: []
+    property var renewed: []
+    property var noted: []
+    // The files of one audiobook share its folder and its cover, and are named
+    // by number. Two books in a folder are not.
+    function parts(row) {
+        if (row.kind !== 1 || row.ext === "M4B")
+            return [row];
+        const place = row.key.lastIndexOf("/") + 1, folder = row.key.slice(0, place);
+        const bare = name => name.replace(/\.[^.]*$/, "").replace(/[\d\s._-]+/g, "");
+        const numbered = /^\d{1,3}(\D|$)/.test(row.key.slice(place)), mine = bare(row.key.slice(place));
+        const rest = kinds[1].filter(other => other.key.startsWith(folder) && !other.key.includes("/", place) && (/^\d{1,3}(\D|$)/.test(other.key.slice(place)) ? numbered : bare(other.key.slice(place)) === mine));
+        return rest.length > 1 ? rest : [row];
+    }
+    function describe(changes) {
+        const before = backend.describe(changes);
+        if (track) {
+            const now = library.find(row => row.key === track.key);
+            if (now && changes.some(change => change.key === now.key)) {
+                track = Object.assign({}, track, { title: now.title, author: now.author });
+                playingCover = coverOf(now);
+            }
+        }
+        return before;
+    }
+    function renew(wish, cover) {
+        const changes = wish.keys.map(key => Object.assign({ key: key }, wish.names || {}, cover ? { cover: cover, picked: true } : {}));
+        if (!cover && !wish.names)
+            return;
+        const before = describe(changes);
+        if (before.length)
+            regret(wish.names ? qsTr("Updated %1").arg(wish.names.title) : qsTr("New cover"), () => describe(before));
+    }
+    function renewSome() {
+        const changes = renewing;
+        renewing = [];
+        if (changes.length)
+            renewed = renewed.concat(describe(changes));
+        for (const key of noted)
+            backend.save("looked" + key, 1);
+        noted = [];
+    }
+    function enough(told) {
+        renewSome();
+        const before = renewed;
+        renewed = [];
+        looking = null;
+        if (before.length)
+            regret(qsTr("%n updated", "", before.length), () => describe(before));
+        else if (told)
+            notify(qsTr("Found nothing new"));
+    }
+    // Only what lacks a title or a sharp cover is asked about.
+    function lookUpAll(fresh) {
+        if (backend.working.includes("lookups"))
+            return;
+        const seen = new Set(), rows = [];
+        for (const row of kinds[0].concat(kinds[1])) {
+            if (seen.has(row.key) || (fresh && backend.get("looked" + row.key, 0)))
+                continue;
+            const all = parts(row);
+            for (const part of all) {
+                seen.add(part.key);
+                rows.push({ key: part.key, title: part.title, author: part.author, kind: part.kind, cover: coverOf(part), edited: !!part.edited, picked: !!part.picked, shared: all.length > 1 });
+            }
+        }
+        if (rows.length)
+            backend.run("lookups", JSON.stringify({ country: country, rows: rows }), 0);
+        else if (!fresh)
+            notify(qsTr("Found nothing new"));
+    }
+    function leaveOut(row) {
+        forget([row], qsTr("Removed %1").arg(row.title));
+    }
+    function unfollow(feed) {
+        const rows = kinds[2].filter(row => row.feed === feed);
+        onlyFeed = "";
+        forget(rows, qsTr("No longer following %1").arg(rows[0]?.author || feed));
+    }
+    function setFinished(row, done) {
+        if (track && track.key === row.key)
+            closePlayer();
+        const names = ["progress", "audio", "pos"].map(name => name + row.key);
+        const before = names.map(name => backend.get(name, ""));
+        const pos = positionOf(row.key);
+        if (row.kind > 0) {
+            backend.save("audio" + row.key, 0);
+            backend.save("pos" + row.key, JSON.stringify({ updated: after(pos.updated), ms: 0, duration: pos.duration || row.length || 0, finished: done }));
+        }
+        // A book keeps its place, so it also knows how far it had come.
+        const share = pos.locator?.locations?.totalProgression;
+        backend.save("progress" + row.key, done ? "✓" : row.kind === 0 && share > 0 ? Math.min(99, Math.round(100 * share)) + "%" : "");
+        revision++;
+        regret(done ? qsTr("Marked as finished") : qsTr("Marked as not finished"), () => {
+            // Later than the change it takes back, for the other devices.
+            if (row.kind > 0) {
+                const now = positionOf(row.key);
+                before[2] = JSON.stringify(Object.assign({ ms: Number(before[1]) || 0, finished: before[0] === "✓" }, JSON.parse(before[2] || "{}"), { updated: after(now.updated) }));
+            }
+            names.forEach((name, i) => backend.save(name, before[i]));
+            revision++;
+        });
+    }
+    // Media goes together. One job for each of a thousand files takes minutes.
+    function importAll(urls) {
+        const media = [];
+        for (let url of urls) {
+            const path = backend.path(url);
+            if (/^(https?|magnet):/i.test(url))
+                followLink(String(url));
+            else if (/\.(zip|torrent)$/i.test(path))
+                importPath(path);
+            else if (path)
+                media.push(path);
+        }
+        backend.bring(media);
+    }
+    // A feed, or a magnet link, which asks first.
+    function followLink(s) {
+        if (/^magnet:/i.test(s))
+            importPath(s);
+        else
+            backend.run("feed", s, 0);
     }
     function importPath(s) {
         if (s.toLowerCase().endsWith(".zip")) {
             restoreDialog.sourcePath = s;
             restoreDialog.open();
-        } else if (s.endsWith(".torrent") || s.startsWith("magnet:")) {
+        } else if (s.toLowerCase().endsWith(".torrent") || /^magnet:/i.test(s)) {
             consent.src = s;
             consent.open();
         } else
@@ -235,8 +530,8 @@ ApplicationWindow {
     property string onlyFeed: ""
     readonly property var shows: {
         const found = new Map();
-        for (let row of backend.library)
-            if (row.kind === 2 && row.feed && !found.has(row.feed))
+        for (let row of kinds[2])
+            if (row.feed && !found.has(row.feed))
                 found.set(row.feed, row.author || row.feed);
         return Array.from(found, ([feed, title]) => ({ feed: feed, title: title }));
     }
@@ -244,20 +539,130 @@ ApplicationWindow {
         for (let entry of shows)
             backend.run("feed", entry.feed, 0);
     }
+    // A downloaded episode, for as long as its file is there.
+    function kept(row) {
+        const file = backend.get("offline" + row.key, "");
+        return file && backend.exists(file) ? file : "";
+    }
+    // The file only. The episode and how far it is heard stay.
+    function dropDownload(row) {
+        if (!backend.discard(kept(row))) {
+            notify(qsTr("The download could not be deleted"));
+            return;
+        }
+        backend.save("offline" + row.key, "");
+        revision++;
+        notify(qsTr("Download deleted"));
+    }
     function progressOf(row) {
         const tick = revision;
         return backend.get("progress" + row.key, "");
+    }
+    // What a book without a cover is bound in.
+    function clothOf(row) {
+        return ["#28474d", "#5a3529", "#34375c", "#4a4028", "#553045"][Array.from(row ? row.title : "").reduce((v, c) => (v * 31 + c.charCodeAt(0)) % 5, 0)];
     }
     function coverOf(row) {
         const tick = revision;
         return row.cover || backend.get("art" + row.key, "");
     }
-    readonly property var unfinished: historyRows.filter(row => !["100%", "✓"].includes(progressOf(row)))
+    function ended(text) {
+        return text === "✓" || text === "100%";
+    }
+    function finished(row) {
+        return ended(progressOf(row));
+    }
+    readonly property var unfinished: historyRows.filter(row => !finished(row))
+    // The newest that aren't heard yet. It stops at enough, as a shelf can hold thousands.
+    function fresh(count, skip) {
+        const found = [];
+        for (let row of kinds[2]) {
+            if (found.length === count)
+                break;
+            if (!finished(row) && !skip?.includes(row.key))
+                found.push(row);
+        }
+        return found;
+    }
+    // Where something was left. A place taken back to nothing is an empty text.
+    function positionOf(key) {
+        return JSON.parse(backend.get("pos" + key, "") || "{}");
+    }
+    // How far something has come, 0 to 1, and the same in words.
+    function lengthOf(row) {
+        return positionOf(row.key).duration || row.length || 0;
+    }
+    function shareOf(row, text = progressOf(row)) {
+        if (ended(text))
+            return 1;
+        if (text.endsWith("%"))
+            return Math.min(1, (parseFloat(text) || 0) / 100);
+        const whole = text && row.kind > 0 ? lengthOf(row) : 0;
+        return whole ? Math.min(1, Number(backend.get("audio" + row.key, 0)) / whole) : 0;
+    }
+    function statusOf(row, text = progressOf(row), share = shareOf(row, text)) {
+        if (track && track.key === row.key)
+            return qsTr("Now playing");
+        if (share === 1)
+            return "✓";
+        return row.kind > 0 && share ? qsTr("%1 left").arg(span(lengthOf(row) * (1 - share))) : text;
+    }
+    function span(ms) {
+        const minutes = Math.max(1, Math.round(ms / 60000));
+        return minutes < 60 ? qsTr("%1 min").arg(minutes) : qsTr("%1 h %2 min").arg(Math.floor(minutes / 60)).arg(minutes % 60);
+    }
+    function dayOf(ms) {
+        const then = new Date(ms), now = new Date();
+        const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(then.getFullYear(), then.getMonth(), then.getDate())) / 86400000);
+        if (days === 0)
+            return qsTr("Today");
+        if (days === 1)
+            return qsTr("Yesterday");
+        return then.toLocaleDateString(Qt.locale(translator.language), then.getFullYear() === now.getFullYear() ? qsTr("d MMM") : qsTr("d MMM yyyy"));
+    }
+    // The line below a title. An episode is chosen by its day and its length.
+    function aboutOf(row) {
+        if (row.kind !== 2)
+            return row.author;
+        const tick = revision;
+        return [row.date ? dayOf(row.date) : "", row.length ? span(row.length) : "", kept(row) ? qsTr("Downloaded") : "", onlyFeed && !home ? "" : row.author].filter(part => part).join("  ·  ");
+    }
+    function bed(pick) {
+        sleepPick = pick;
+        sleepEnds = pick < 0 ? 1 : 0;
+        sleepLeft = Math.max(0, pick) * 60000;
+        sleep.hush();
+        sleep.aim();
+    }
+    // Is there more to hear after the end that was chosen?
+    function canStay() {
+        return sleepPick > 0 || (sleepPick < 0 && !!track && (sleep.goal >= 0 || (track.kind === 1 && !!neighbour(true))));
+    }
+    function stayUp() {
+        if (!canStay())
+            return;
+        if (sleepPick < 0)
+            ++sleepEnds;
+        else
+            sleepLeft += 15 * 60000;
+        sleep.hush();
+        sleep.aim();
+    }
+    // The sound comes back at full strength with the next press on play.
+    function nod(ms) {
+        asked = false;
+        player.pause();
+        if (ms >= 0)
+            player.position = ms;
+        bed(0);
+    }
     function closePlayer() {
         remember();
+        letGo();
         player.stop();
         track = null;
-        sleepMinutes = 0;
+        bed(0);
+        afterSleep = null;
         revision++;
     }
     function fullScreen() {
@@ -273,12 +678,19 @@ ApplicationWindow {
     property int panelTab: 0
     readonly property bool docked: stage.width >= 980
     readonly property var places: (doc.toc || []).map(entry => {
-        const found = Locator.find(doc, { href: entry.href, locations: { progression: 0 }, text: { highlight: entry.title } });
+        // The worker knows the place, except in a document it read before.
+        const found = entry.start !== undefined ? entry : Locator.find(doc, { href: entry.href, locations: { progression: 0 }, text: { highlight: entry.title } });
         return found ? { title: entry.title, level: entry.level, page: found.page, start: found.start } : null;
     }).filter(entry => entry)
     readonly property int chapter: {
         const at = settled && settled.page === page ? settled.anchor : 0;
         let current = -1;
+        if (paged && reader) {
+            for (let i = 0; i < places.length; i++)
+                if (reader.reached(places[i].page, places[i].start))
+                    current = i;
+            return current;
+        }
         for (let i = 0; i < places.length; i++)
             if (places[i].page < page || (places[i].page === page && places[i].start <= at + 40))
                 current = i;
@@ -297,21 +709,34 @@ ApplicationWindow {
     function closePanel() {
         preserveLine();
         panel = false;
-        view.forceActiveFocus();
+        focusText();
     }
     function jumpTo(part, start, fraction) {
         if (!docked)
             panel = false;
+        if (paged) {
+            const length = (doc.chunks[part] || "").length;
+            openAt(part, start > 0 ? start : Math.round(Math.max(0, fraction || 0) * length));
+            return;
+        }
         turn(part - page);
         anchorChar = start;
         restore.fraction = fraction || 0;
         restore.restart();
-        view.forceActiveFocus();
+        focusText();
+    }
+    // Shows a place in the book at once. What was looked for is lit up.
+    function openAt(part, letter, length) {
+        restore.stop();
+        page = part;
+        reader.go(part, letter, length || 0);
+        remember();
+        focusText();
     }
     property var marks: []
     function markup(raw) {
         function escape(value) {
-            return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>").replace(/[\ue000-\ue1ff]/g, c => {
+            return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\r/g, " ").replace(/\n/g, "<br>").replace(/[\ue000-\ue1ff]/g, c => {
                 const uri = doc.images?.[c.charCodeAt(0) - 0xe000];
                 if (!uri)
                     return c;
@@ -320,7 +745,10 @@ ApplicationWindow {
         }
         let start = 0;
         let output = "";
-        const highlights = marks.filter(m => m.page === page && m.end > m.start).sort((a, b) => a.start - b.start);
+        // One that began in the part before may go on in this.
+        const before = (doc.chunks[page - 1] || "").length;
+        const highlights = marks.filter(m => m.end > m.start && (m.page === page || (m.page === page - 1 && m.end > before)))
+            .map(m => m.page === page ? m : { start: 0, end: m.end - before }).sort((a, b) => a.start - b.start);
         for (let mark of highlights) {
             if (mark.end <= start)
                 continue;
@@ -328,7 +756,7 @@ ApplicationWindow {
             output += '<span style="background-color:#f6ce70;color:#292114">' + escape(raw.slice(Math.max(start, mark.start), mark.end)) + '</span>';
             start = mark.end;
         }
-        return '<p style="white-space:normal;line-height:' + Math.round(leading * 100) + '%">' + output + escape(raw.slice(start)) + '</p>';
+        return '<p style="white-space:pre-wrap;line-height:' + Math.round(leading * 100) + '%">' + output + escape(raw.slice(start)) + '</p>';
     }
     function updateMarks(values) {
         if (!book)
@@ -364,6 +792,22 @@ ApplicationWindow {
     function markPage() {
         if (!book || !doc.count)
             return;
+        if (paged) {
+            const chosen = reader.selection();
+            const at = readingAnchor();
+            const label = chosen ? chosen.text.slice(0, 120) : qsTr("Bookmark");
+            updateMarks(marks.concat([{
+                page: chosen ? chosen.page : page,
+                updated: Date.now(),
+                start: chosen ? chosen.start : at,
+                end: chosen ? chosen.end : at,
+                label: label,
+                offset: (chosen ? chosen.start : at) / Math.max(1, doc.chunks[chosen ? chosen.page : page].length)
+            }]).map(identify));
+            reader.deselect();
+            notify(label);
+            return;
+        }
         let label = body.selectedText.slice(0, 120) || qsTr("Bookmark");
         updateMarks(marks.concat([
             {
@@ -382,8 +826,13 @@ ApplicationWindow {
     // reflow is not a move, so a stale device never overrules a newer one.
     property var settled: null
     property bool rebase: false
+    // The open book was finished when it was opened. A look inside doesn't change
+    // that. Reading on from an earlier place does.
+    property bool over: false
     property var arriving: null
     function readingAnchor() {
+        if (paged)
+            return reader && !restore.running ? reader.letter : Math.max(0, anchorChar);
         if (doc.chunks && heldWidth && view.width !== heldWidth)
             return held;
         return doc.chunks && view.contentY > body.y ? body.positionAt(1, view.contentY - body.y) : 0;
@@ -396,7 +845,7 @@ ApplicationWindow {
         if (!first && here.page === settled.page && Math.abs(here.anchor - settled.anchor) < 150)
             return;
         settled = here;
-        const old = JSON.parse(backend.get("pos" + book.key, "{}"));
+        const old = positionOf(book.key);
         if (first && (old.updated || (!here.page && !here.anchor)))
             return;
         backend.save("pos" + book.key, JSON.stringify({
@@ -405,7 +854,7 @@ ApplicationWindow {
         }));
     }
     function stampAudio(ms, finished) {
-        const old = JSON.parse(backend.get("pos" + track.key, "{}"));
+        const old = positionOf(track.key);
         if (old.finished === finished && Math.abs((old.ms || 0) - ms) < 2000)
             return;
         backend.save("pos" + track.key, JSON.stringify({
@@ -431,12 +880,15 @@ ApplicationWindow {
     }
     function placeMarks() {
         const placed = marks.map(mark => {
-            if (mark.page >= 0)
+            if (mark.page >= 0 && Locator.fits(doc, mark))
                 return identify(mark);
             const place = Locator.find(doc, mark.locator);
-            return place ? Object.assign({}, mark, place, {
+            // Words that are gone from the text leave the highlight where it was.
+            if (!place || (mark.page >= 0 && place.end <= place.start))
+                return mark;
+            return Object.assign({}, mark, place, {
                 offset: doc.chunks ? place.start / Math.max(1, doc.chunks[place.page].length) : 0
-            }) : mark;
+            });
         });
         if (JSON.stringify(placed) !== JSON.stringify(marks))
             updateMarks(placed);
@@ -504,7 +956,7 @@ ApplicationWindow {
                 continue;
             if (change.marks)
                 applyMarks(row, change.marks);
-            const mine = JSON.parse(backend.get("pos" + row.key, "{}"));
+            const mine = positionOf(row.key);
             if (change.position && (mine.updated || 0) <= change.position.updated)
                 applyPosition(row, change.position);
         }
@@ -530,7 +982,7 @@ ApplicationWindow {
             } else if (mark.locator) {
                 delete gone[id];
                 if (index >= 0)
-                    list[index].updated = mark.updated;
+                    Object.assign(list[index], { updated: mark.updated, label: mark.label });
                 else
                     list.push({ id: id, updated: mark.updated, page: -1, start: 0, end: 0, offset: 0, label: mark.label, locator: mark.locator });
             }
@@ -597,14 +1049,26 @@ ApplicationWindow {
         repeat: true
         onTriggered: syncNow()
     }
+    function noteShare(share) {
+        if (!over)
+            backend.save("progress" + book.key, Math.round(100 * share) + "%");
+    }
     function remember() {
         if (book && doc.count) {
             stampReading();
+            if (paged && restore.running)
+                return;
             backend.save("page" + book.key, page);
-            if (doc.chunks && !restore.running)
-                backend.save("anchor" + book.key, view.contentY > body.y ? body.positionAt(1, view.contentY - body.y) : -1);
-            backend.save("offset" + book.key, Math.max(0, view.contentY) / Math.max(1, view.contentHeight));
-            backend.save("progress" + book.key, Math.round(100 * (page + Math.min(1, (view.contentY + view.height) / Math.max(1, view.contentHeight))) / doc.count) + "%");
+            if (paged) {
+                backend.save("anchor" + book.key, reader.letter > 0 ? reader.letter : -1);
+                backend.save("offset" + book.key, reader.letter / Math.max(1, doc.chunks[page].length));
+                noteShare(reader.share);
+            } else {
+                if (doc.chunks && !restore.running)
+                    backend.save("anchor" + book.key, view.contentY > body.y ? body.positionAt(1, view.contentY - body.y) : -1);
+                backend.save("offset" + book.key, Math.max(0, view.contentY) / Math.max(1, view.contentHeight));
+                noteShare((page + Math.min(1, (view.contentY + view.height) / Math.max(1, view.contentHeight))) / doc.count);
+            }
         }
         if (track && resumeMs < 0 && player.position > 0) {
             let done = track.kind === 2 && player.duration > 60000 && player.position >= player.duration - 30000;
@@ -614,8 +1078,26 @@ ApplicationWindow {
         }
     }
     function openItem(row) {
+        openFrom(row, null);
+    }
+    // from is what was clicked, or false to skip the way from the shelf.
+    function openFrom(row, from) {
         if (!row)
             return;
+        const bound = row.kind === 0 && from !== false && binds(row);
+        let start = null;
+        let asked = false;
+        if (row.kind === 0) {
+            // The first book is fetched while the desk is set for it.
+            asked = !desked && !book && !Number(backend.get("jump" + row.key, 0));
+            if (asked)
+                backend.run("read", row.key, Number(backend.get("page" + row.key, 0)));
+            desked = true;
+            if (reader) {
+                reader.body.finish();
+                start = bound && !book ? reader.body.find(row.key, from || null) : null;
+            }
+        }
         remember();
         last = row.key;
         activity = [row.key].concat(activity.filter(k => k !== row.key)).slice(0, 24);
@@ -629,21 +1111,24 @@ ApplicationWindow {
             zoom = 1;
             view.contentX = 0;
             anchorChar = Number(backend.get("anchor" + row.key, -1));
-            view.forceActiveFocus();
+            focusText();
             marks = JSON.parse(backend.get("marks" + row.key, "[]"));
             doc = {};
             page = Number(backend.get("page" + row.key, 0));
             restore.fraction = Number(backend.get("offset" + row.key, 0));
             settled = null;
             rebase = true;
-            arriving = Number(backend.get("jump" + row.key, 0)) ? JSON.parse(backend.get("pos" + row.key, "{}")).locator || null : null;
+            over = ["100%", "✓"].includes(progressOf(row));
+            arriving = Number(backend.get("jump" + row.key, 0)) ? positionOf(row.key).locator || null : null;
             openImagePlace();
             if (cachedKey === backend.fingerprint(row.key) && cachedDoc.count) {
                 doc = cachedDoc;
                 arrive();
                 restore.restart();
-            } else
+            } else if (!asked)
                 backend.run("read", row.key, page);
+            if (bound && reader && start)
+                reader.body.open(start);
         } else {
             audioEngine.active = true;
             player.stop();
@@ -654,12 +1139,11 @@ ApplicationWindow {
             if (!book && narrow)
                 nowPlaying.open();
             chapters = [];
-            resumeMs = Number(backend.get("audio" + row.key, 0));
-            player.source = "";
-            player.source = row.kind === 2 ? backend.get("offline" + row.key, row.source) : backend.local(row.key);
+            afterSleep = null;
+            letGo();
             if (row.kind === 1)
                 backend.run("chapters", row.key, 0);
-            player.play();
+            load(Number(backend.get("audio" + row.key, 0)));
         }
     }
     function turn(delta) {
@@ -668,20 +1152,27 @@ ApplicationWindow {
         if (page + delta < 0 || page + delta >= doc.count)
             return;
         anchorChar = -1;
+        if (delta > 0)
+            over = false;
         page += delta;
         view.contentY = 0;
         view.contentX = 0;
         restore.fraction = 0;
-        if (doc.image) {
-            doc = {};
+        // The old picture stays until the new one is there, so quick presses count.
+        if (doc.image)
             backend.run("read", book.key, page);
-        } else
+        else
             remember();
     }
     function scroll(dir) {
         const end = Math.max(0, view.contentHeight - view.height);
         if (!doc.count)
             return;
+        if (paged) {
+            if (!restore.running)
+                reader.turn(dir);
+            return;
+        }
         restore.stop();
         heldWidth = view.width;
         view.cancelFlick();
@@ -689,24 +1180,63 @@ ApplicationWindow {
             if (page + dir < 0 || page + dir >= doc.count)
                 return;
             turn(dir);
-            if (dir < 0 && doc.chunks) {
+            if (dir < 0) {
                 restore.fraction = 1;
-                restore.restart();
+                if (doc.chunks)
+                    restore.restart();
             }
         } else {
             // Carry one complete line over the edge even with large type.
-            let stride = Math.max(1, view.height - Math.max(size * leading * 1.4, 32));
+            let stride = Math.max(1, view.height - Math.max(typeSize * leading * 1.4, 32));
             let goal = Math.max(0, Math.min(end, view.contentY + dir * stride));
             if (doc.chunks && goal > 0 && goal < end) {
                 let pos = body.positionAt(1, Math.max(0, goal - body.y));
                 let snap = body.positionToRectangle(pos).y + body.y;
-                if (Math.abs(snap - goal) < size * leading && dir * (snap - view.contentY) > 1 && Math.abs(snap - view.contentY) < view.height - size)
+                if (Math.abs(snap - goal) < typeSize * leading && dir * (snap - view.contentY) > 1 && Math.abs(snap - view.contentY) < view.height - typeSize)
                     goal = snap;
             }
+            if (dir > 0)
+                over = false;
             view.contentY = Math.max(0, Math.min(end, goal));
         }
     }
+    // To the beginning or the end, of the book or of what is read now.
+    function toEdge(dir, all) {
+        if (!doc.count)
+            return;
+        if (paged) {
+            reader.edge(dir, all);
+            return;
+        }
+        if (all || doc.image)
+            turn((dir < 0 ? 0 : doc.count - 1) - page);
+        if (doc.image)
+            return;
+        restore.stop();
+        anchorChar = -1;
+        restore.fraction = dir < 0 ? 0 : 1;
+        restore.restart();
+    }
+    // The reader, made for the first book that is opened, and kept.
+    property bool desked: false
+    // Shuts the book, and puts it back on the shelf when it is seen there.
     function back() {
+        if (paged && reader && !reader.body.busy) {
+            const key = book.key;
+            remember();
+            reader.body.close(() => {
+                leave();
+                return () => reader ? reader.body.find(key) : null;
+            }, true);
+        } else if (reader && reader.body.busy) {
+            // In a hurry, so without the way back.
+            reader.body.finish();
+            if (book)
+                leave();
+        } else
+            leave();
+    }
+    function leave() {
         remember();
         restore.stop();
         book = null;
@@ -723,153 +1253,72 @@ ApplicationWindow {
         if (!track)
             return;
         if (chapters.length) {
-            const eligible = chapters.filter(c => next ? c.ms > player.position + 300 : c.ms < player.position - 1500);
+            const eligible = chapters.filter(c => next ? c.ms > mediaPosition + 300 : c.ms < mediaPosition - 1500);
             if (eligible.length) {
                 seekTo(next ? eligible[0].ms : eligible[eligible.length - 1].ms);
                 return;
             }
         }
+        const row = neighbour(next);
+        if (row)
+            openItem(row);
+        else if (!next)
+            seekTo(0);
+    }
+    // The file or episode after this one, or before it.
+    function neighbour(next) {
         const prefix = track.key.slice(0, track.key.lastIndexOf("/") + 1);
-        let sequence = backend.library.filter(r => r.kind === track.kind && (r.kind === 2 ? r.feed === track.feed : r.key.slice(0, r.key.lastIndexOf("/") + 1) === prefix));
+        let sequence = library.filter(r => r.kind === track.kind && (r.kind === 2 ? r.feed === track.feed : r.key.slice(0, r.key.lastIndexOf("/") + 1) === prefix));
         if (track.kind === 1)
             sequence.sort((a, b) => a.key.localeCompare(b.key, undefined, {
                     numeric: true
                 }));
         const index = sequence.findIndex(r => r.key === track.key);
-        if (index >= 0 && sequence[index + (next ? 1 : -1)])
-            openItem(sequence[index + (next ? 1 : -1)]);
-        else if (!next)
-            seekTo(0);
+        return index >= 0 && sequence[index + (next ? 1 : -1)] || null;
+    }
+    readonly property var chapterStarts: chapters.map(c => c.ms)
+    // Off, on, or whatever the desktop asks for until someone chooses.
+    property int motion: Number(backend.get("motion", -1))
+    onMotionChanged: backend.save("motion", motion)
+    readonly property bool lively: motion < 0 ? Application.styleHints.accessibility?.motionPreference !== 1 : motion === 1
+    readonly property Waveform wave: Waveform {
+        source: audioEngine.item ? audioEngine.item.source : ""
     }
     Dialog {
         id: nowPlaying
         parent: stage
         objectName: "nowPlaying"
-        Overlay.modal: Rectangle { color: "#99000000" }
+        Overlay.modal: Shade { color: "#99000000" }
         modal: true
         anchors.centerIn: parent
-        width: Math.min(stage.width - 20, 550)
-        height: Math.min(stage.height - 20, 670)
-        padding: 16
-        background: Rectangle {
-            color: win.color
-            border.color: line
-            radius: theme.radius
-        }
-        contentItem: ColumnLayout {
-            spacing: 6
-            RowLayout {
-                Kicker {
-                    text: qsTr("Now playing")
-                }
-                Action {
-                    text: "×"
-                    onClicked: nowPlaying.close()
-                }
-            }
-            Flickable {
-                id: record
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                contentHeight: recordInfo.height
-                contentWidth: width
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar {}
-                Column {
-                    id: recordInfo
-                    width: record.width
-                    spacing: 7
-                    Rectangle {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        height: Math.max(64, Math.min(210, nowPlaying.height - 345))
-                        width: height
-                        color: surface
-                        border.color: line
-                        Image {
-                            visible: !playingCover
-                            anchors.fill: parent
-                            source: "qrc:/mark.png"
-                        }
-                        Image {
-                            anchors.fill: parent
-                            source: playingCover
-                            asynchronous: true
-                            fillMode: Image.PreserveAspectFit
-                        }
-                    }
-                    Label {
-                        text: track ? track.title : ""
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        horizontalAlignment: Text.AlignHCenter
-                        width: parent.width
-                        font.bold: true
-                        font.pixelSize: 19
-                    }
-                    Label {
-                        text: track ? track.author : ""
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        horizontalAlignment: Text.AlignHCenter
-                        width: parent.width
-                        color: dim
-                    }
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                visible: chapters.length > 0 || audioMarks.length > 0
-                ComboBox {
-                    visible: chapters.length > 0
-                    Layout.fillWidth: true
-                    model: chapters
-                    textRole: "name"
-                    onActivated: i => seekTo(chapters[i].ms)
-                }
-                ComboBox {
-                    visible: audioMarks.length > 0
-                    Layout.fillWidth: true
-                    model: audioMarks.map(ms => "★  " + clock(ms))
-                    onActivated: i => seekTo(audioMarks[i])
-                }
-            }
-            Slider {
-                Layout.fillWidth: true
-                from: 0
-                to: Math.max(1, player.duration)
-                value: player.position
-                onMoved: seekTo(value)
-            }
-            RowLayout {
-                Caption {
-                    text: clock(player.position)
-                    font.family: "monospace"
-                }
-                Item {
-                    Layout.fillWidth: true
-                }
-                Caption {
-                    text: "−" + clock(Math.max(0, player.duration - player.position))
-                    font.family: "monospace"
-                    color: dim
-                }
-            }
+        width: stage.width
+        height: stage.height
+        padding: 0
+        topPadding: 0
+        bottomPadding: 0
+        background: Rectangle { color: win.color }
+        contentItem: NowPlaying {
+            app: win
+            mover: compact ? placer : null
+            onCloseRequested: nowPlaying.close()
             RowLayout {
                 Layout.alignment: Qt.AlignHCenter
                 spacing: narrow ? 10 : 22
-                Action {
+                Glyph {
                     text: "󰒮"
+                    tip: qsTr("Previous chapter")
                     font.pixelSize: 22
                     onClicked: chapterStep(false)
                 }
                 Action {
                     text: "−" + jump
-                    onClicked: seekTo(player.position - jump * 1000)
+                    tip: qsTr("Back %1 seconds").arg(jump)
+                    onClicked: seekTo(mediaPosition - jump * 1000)
                 }
                 AbstractButton {
                     implicitHeight: 62
                     implicitWidth: 62
+                    Accessible.name: qsTr("Play or pause")
                     background: Rectangle {
                         color: lime
                         radius: 31
@@ -877,18 +1326,21 @@ ApplicationWindow {
                     contentItem: Caption {
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
-                        font.pixelSize: 25
+                        font.pixelSize: 30
                         color: desktopColors ? theme.accentForeground : "black"
-                        text: player.playing ? "Ⅱ" : "▶"
+                        font.family: icons
+                        text: going ? "󰏤" : "󰐊"
                     }
-                    onClicked: toggle()
+                    onClicked: playPause()
                 }
                 Action {
                     text: "+" + jump
-                    onClicked: seekTo(player.position + jump * 1000)
+                    tip: qsTr("Forward %1 seconds").arg(jump)
+                    onClicked: seekTo(mediaPosition + jump * 1000)
                 }
-                Action {
+                Glyph {
                     text: "󰒭"
+                    tip: qsTr("Next chapter")
                     font.pixelSize: 22
                     onClicked: chapterStep(true)
                 }
@@ -900,35 +1352,182 @@ ApplicationWindow {
                 Action {
                     text: "☆  " + qsTr("Bookmark")
                     onClicked: {
-                        audioMarks = Array.from(new Set(audioMarks.concat([player.position]))).sort((a, b) => a - b);
+                        audioMarks = Array.from(new Set(audioMarks.concat([mediaPosition]))).sort((a, b) => a - b);
                         backend.save("cue" + track.key, JSON.stringify(audioMarks));
                     }
                 }
             }
+            Action {
+                objectName: "stayUp"
+                visible: canStay()
+                Layout.alignment: Qt.AlignHCenter
+                text: sleepPick < 0 ? qsTr("One more chapter") : qsTr("15 more minutes")
+                Material.foreground: lime
+                onClicked: stayUp()
+                // The window's own keys rest while this is open.
+                Shortcut {
+                    sequence: "Ctrl+J"
+                    enabled: nowPlaying.visible
+                    onActivated: stayUp()
+                }
+            }
         }
     }
-    readonly property string playState: player.playing ? "Playing" : (track ? "Paused" : "Stopped")
+    // Asked to play, also while the sound is still on its way.
+    readonly property bool going: player.playing || waiting || (dropped && asked)
+    readonly property bool waiting: !!track && resumeMs >= 0 && asked && !dropped && player.mediaStatus === MediaPlayer.LoadingMedia
+    property bool asked: false
+    readonly property string playState: going && !stuck ? "Playing" : (track ? "Paused" : "Stopped")
     readonly property string mediaTitle: track ? track.title : ""
-    readonly property real mediaPosition: player.position
-    readonly property real mediaDuration: player.duration
+    // The place that is asked for counts until the sound is there.
+    readonly property real mediaPosition: resumeMs > 0 ? resumeMs : player.position
+    readonly property real mediaDuration: player.duration || spanned
     function seekTo(ms) {
         if (!track)
             return;
-        player.position = Math.max(0, Math.min(ms, player.duration));
+        const to = Math.max(0, mediaDuration > 0 ? Math.min(ms, mediaDuration) : ms);
+        if (resumeMs >= 0 && (dropped || waiting))
+            resumeMs = to;
+        else
+            player.position = to;
     }
-    function toggle() {
+    // The line is down. What was playing is let go, so FFmpeg doesn't try again
+    // many times a second, and the place is kept in resumeMs.
+    property bool dropped: false
+    property int tries: 0
+    property bool patient: false
+    // Nothing is heard, though something should be.
+    property bool dry: false
+    property real dryAt: 0
+    readonly property bool stuck: going && dry
+    property real spanned: 0
+    function reopen(ms) {
+        spanned = mediaDuration;
+        dropped = false;
+        load(ms);
+    }
+    function load(ms) {
+        player.stop();
+        player.source = "";
+        resumeMs = ms;
+        player.source = track.kind === 2 ? kept(track) || track.source : backend.local(track.key);
+        asked = true;
+        player.play();
+    }
+    function lineDown() {
+        drain.stop();
+        spanned = mediaDuration;
+        const at = mediaPosition;
+        remember();
+        patient = patient || resumeMs < 0;
+        player.stop();
+        resumeMs = at;
+        dropped = true;
+        dry = asked;
+        dryAt = at;
+        if (!asked)
+            return;
+        // The first at once, as hosts hang up on a long pause, and then for about
+        // ten minutes. Qt doesn't tell a refusal from a line that is down, so
+        // what never opened is given up after a few seconds.
+        if (tries > (patient ? 42 : 3)) {
+            asked = dry = false;
+            notify(qsTr("Can't play this now. Check the connection"));
+            return;
+        }
+        redial.interval = [200, 1000, 2000, 4000, 8000][tries] ?? 15000;
+        redial.restart();
+        if (++tries === 2)
+            notify(qsTr("Waiting for the connection"));
+    }
+    function letGo() {
+        redial.stop();
+        drain.stop();
+        asked = dropped = dry = patient = false;
+        tries = 0;
+        spanned = 0;
+    }
+    Timer {
+        id: redial
+        onTriggered: reopen(resumeMs)
+    }
+    // What has already come is played first.
+    Timer {
+        id: drain
+        property real heard: -1
+        interval: 500
+        repeat: true
+        onRunningChanged: heard = -1
+        onTriggered: {
+            if (player.playing && resumeMs < 0 && player.position !== heard) {
+                heard = player.position;
+                return;
+            }
+            asked = asked && player.playing;
+            lineDown();
+        }
+    }
+    // Quiet without an error: a slow line, or a far place in an episode that has
+    // to be read up to. That is only told. To open again would be to start the
+    // reading over, and Qt gives up by itself when nothing at all has come for 20 seconds.
+    Timer {
+        property real seen: -1
+        // How many times it has moved, or stood still when below zero.
+        property int run: 0
+        interval: 2000
+        repeat: true
+        running: going && !dropped && !!track && track.kind === 2
+        onRunningChanged: {
+            seen = -1;
+            run = 0;
+        }
+        onTriggered: {
+            const still = mediaPosition === seen;
+            run = still ? Math.min(0, run) - 1 : Math.max(0, run) + 1;
+            seen = mediaPosition;
+            if (still) {
+                if (!dry && tries < 2)
+                    notify(qsTr("Waiting for the connection"));
+                dry = true;
+                dryAt = seen;
+            }
+            if (run > 3)
+                tries = 0;
+        }
+    }
+    function playPause() {
         if (!track)
             return;
+        if (dropped || player.mediaStatus === MediaPlayer.InvalidMedia) {
+            if (going) {
+                redial.stop();
+                asked = dry = false;
+                return;
+            }
+            tries = 0;
+            dry = patient = false;
+            reopen(Math.max(0, mediaPosition));
+            return;
+        }
         if (player.mediaStatus === MediaPlayer.EndOfMedia) {
+            const next = afterSleep;
+            afterSleep = null;
+            if (next && library.some(r => r.key === next.key)) {
+                openItem(next);
+                return;
+            }
             resumeMs = -1;
+            asked = true;
             player.position = 0;
             player.play();
             return;
         }
-        if (player.playing)
-            player.pause();
-        else if (track)
+        asked = !going;
+        dry = false;
+        if (asked)
             player.play();
+        else
+            player.pause();
     }
     function clock(ms) {
         let seconds = Math.floor(ms / 1000);
@@ -940,100 +1539,42 @@ ApplicationWindow {
         if (Qt.application.name === "bookiro" && Qt.application.arguments.length === 1 && !Number(backend.get("welcomeSeen", 0)))
             welcome.open();
     }
-    Dialog {
+    // Built when it is shown and gone when it closes, so it costs a start nothing.
+    Loader {
         id: welcome
         objectName: "welcome"
-        parent: stage
-        anchors.centerIn: parent
-        modal: true
-        width: Math.min(520, stage.width - 24)
-        height: Math.min(532, stage.height - 24)
-        padding: width < 420 ? 16 : 26
-        Overlay.modal: Rectangle { color: "#c0000000" }
-        background: Rectangle {
-            color: win.color
-            border.color: line
-            radius: 12
-            Rectangle {
-                anchors.horizontalCenter: parent.horizontalCenter
-                width: 76
-                height: 3
-                color: lime
-            }
+        visible: !!item && item.visible
+        function open() {
+            if (!item)
+                setSource("Welcome.qml", { app: win, parent: stage });
+            item.open();
         }
-        onClosed: backend.save("welcomeSeen", 1)
-        contentItem: ColumnLayout {
-            spacing: 8
-            RowLayout {
-                Image { source: "qrc:/mark.png"; sourceSize.width: 38; fillMode: Image.PreserveAspectFit; Layout.preferredHeight: 38 }
-                Caption { text: "BOOKIRO"; font.family: "monospace"; font.letterSpacing: 4; font.bold: true; font.pixelSize: 17; Layout.fillWidth: true }
-                ToolButton { text: "×"; onClicked: welcome.close() }
+        function close() {
+            item?.close();
+        }
+        function release() {
+            if (!visible)
+                source = "";
+        }
+        Connections {
+            target: welcome.item
+            function onClosed() {
+                backend.save("welcomeSeen", 1);
+                Qt.callLater(welcome.release);
             }
-            Flickable {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                contentHeight: features.height
-                clip: true
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar {}
-                ColumnLayout {
-                    id: features
-                    width: parent.width
-                    spacing: 8
-                    Label {
-                        text: qsTr("Read. Listen. Pick up where you left off.")
-                        font.pixelSize: welcome.width < 420 ? 23 : 28
-                        font.bold: true
-                        wrapMode: Text.Wrap
-                        Layout.fillWidth: true
-                        Layout.bottomMargin: 6
-                    }
-                    Repeater {
-                        model: [qsTr("Read EPUBs and PDFs. Save highlights and bookmarks."), qsTr("Listen to audiobooks with chapters, speed controls and a sleep timer."), qsTr("Follow podcasts by RSS and download episodes for later."), qsTr("Press Ctrl+M to keep reading in a compact panel.")]
-                        RowLayout {
-                            required property int index
-                            required property string modelData
-                            spacing: 14
-                            Layout.fillWidth: true
-                            Rectangle {
-                                color: Qt.alpha(lime, .1)
-                                implicitWidth: 42
-                                implicitHeight: 42
-                                radius: 8
-                                Label { anchors.centerIn: parent; text: index < 3 ? glyphs[index] : "⤢"; color: lime; font.pixelSize: 21 }
-                            }
-                            Label { text: modelData; wrapMode: Text.Wrap; Layout.fillWidth: true; font.pixelSize: 14 }
-                        }
-                    }
-                }
-            }
-            Switch {
-                text: qsTr("Follow Omarchy theme")
-                checked: desktopColors
-                onToggled: desktopColors = checked
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Button { text: qsTr("Home"); onClicked: { welcome.close(); visit(3); } }
-                Button {
-                    Layout.fillWidth: true
-                    text: qsTr("Add files")
-                    background: Rectangle { color: lime; radius: 7 }
-                    contentItem: Label {
-                        text: parent.text
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                        color: desktopColors ? theme.accentForeground : "black"
-                        font.bold: true
-                    }
-                    onClicked: { welcome.close(); files.open(); }
-                }
+            function onChosen(what) {
+                welcome.close();
+                if (what === "podcast") {
+                    method.currentIndex = 1;
+                    link.open();
+                } else
+                    (what === "folder" ? folder : files).open();
             }
         }
     }
     onClosing: storePosition()
     onTabChanged: backend.save("tab", tab)
-    onSizeChanged: backend.save("font", size)
+    onTypeSizeChanged: backend.save("font", typeSize)
     onPaperChanged: backend.save("paper", paper)
     onLeadingChanged: backend.save("leading", leading)
     onGridChanged: backend.save("grid", grid ? 1 : 0)
@@ -1042,16 +1583,40 @@ ApplicationWindow {
         interval: 6000
         onTriggered: message = ""
     }
+    // Most jobs are over before anyone could read about them.
+    Timer {
+        id: linger
+        property bool passed: false
+        readonly property bool over: passed && !!busy
+        interval: 400
+        running: !!busy
+        onRunningChanged: if (running)
+            passed = false
+        onTriggered: passed = true
+    }
     Timer {
         id: restore
         property real fraction: 0
-        interval: 50
+        interval: paged ? 0 : 50
         onTriggered: {
+            if (paged) {
+                const length = (doc.chunks[page] || "").length;
+                reader.go(page, anchorChar > 0 ? anchorChar : Math.round(fraction * length));
+                anchorChar = -1;
+                if (rebase) {
+                    rebase = false;
+                    settled = null;
+                    Qt.callLater(stampReading);
+                }
+                return;
+            }
             let target = doc.chunks && anchorChar > 0 ? body.positionToRectangle(anchorChar).y + body.y : fraction * view.contentHeight;
             heldWidth = view.width;
             view.contentY = Math.max(0, Math.min(Math.max(0, view.contentHeight - view.height), target));
             held = anchorChar > 0 ? anchorChar : readingAnchor();
             anchorChar = -1;
+            if (leftAt)
+                leftAt.y = leftAt.y < 0 ? view.contentY : leftAt.y;
             if (rebase) {
                 rebase = false;
                 settled = null;
@@ -1065,13 +1630,84 @@ ApplicationWindow {
         repeat: true
         onTriggered: remember()
     }
+    // Counts only while there is sound, so a pause doesn't use up the time.
     Timer {
         id: sleep
-        interval: 60000
-        running: sleepMinutes > 0
+        property real next: -1
+        property real goal: -1
+        property real seen: 0
+        property real at: 0
+        property real slope: 0
+        property bool told: false
+        // The ends ahead of here. The last one is the end of the file.
+        function aim() {
+            at = Date.now();
+            seen = player.position;
+            slope = 0;
+            const ends = sleepPick < 0 ? chapters.map(c => c.ms).filter(ms => ms > seen + 300 && (player.duration <= 0 || ms < player.duration - 300)) : [];
+            next = ends.length ? ends[0] : -1;
+            goal = ends[sleepEnds - 1] ?? -1;
+            sleepBeyond = sleepEnds > ends.length + 1;
+            measure();
+        }
+        function measure() {
+            if (sleepPick < 0)
+                sleepLeft = player.duration > 0 ? Math.max(0, (goal < 0 ? player.duration : goal) - player.position) / pace : -1;
+            if (!sleepPick || sleepLeft < 0 || sleepBeyond) {
+                if (player.playing)
+                    fade = 1;
+                return;
+            }
+            slope = slope || Math.max(1, Math.min(10000, sleepLeft));
+            fade = Math.pow(Math.min(1, sleepLeft / slope), 2);
+        }
+        function hush() {
+            told = false;
+            if (offerMore)
+                message = "";
+        }
+        interval: sleepLeft >= 0 && sleepLeft < 12000 ? 100 : 1000
+        running: !!sleepPick && player.playing
         repeat: true
-        onTriggered: if (--sleepMinutes === 0)
-            player.pause()
+        onRunningChanged: {
+            if (!running)
+                hush();
+            else if (Math.abs(player.position - seen) > 500)
+                aim();
+            at = Date.now();
+        }
+        onTriggered: follow()
+        function follow() {
+            const passed = Date.now() - at, moved = player.position - seen;
+            at += passed;
+            seen += moved;
+            if (sleepPick > 0) {
+                // The computer may have slept too.
+                sleepLeft = Math.max(0, sleepLeft - Math.min(passed, 3000));
+                if (!sleepLeft) {
+                    nod();
+                    return;
+                }
+            } else if (moved < -500 || moved > passed * pace + 1000)
+                aim(); // Someone moved, and is awake.
+            else if (next >= 0 && seen >= next) {
+                if (sleepEnds < 2) {
+                    nod(next);
+                    return;
+                }
+                --sleepEnds;
+                aim();
+            }
+            measure();
+            if (sleepLeft < 0 || sleepLeft > 60000 || sleepBeyond)
+                hush();
+            else if (!told && !message && canStay()) {
+                told = true;
+                notify(qsTr("Stopping soon"));
+                offerMore = true;
+                hide.stop();
+            }
+        }
     }
     Connections {
         target: backend
@@ -1080,19 +1716,85 @@ ApplicationWindow {
         }
         function onTransferEnded() {
             transfer = "";
+            passOn();
         }
-        function onFailed(reason, op) {
-            notify(reason);
+        function onFailed(reason, op, src) {
+            const show = op === "feed" ? shows.find(entry => entry.feed === src) : null;
+            notify((show ? show.title + ": " : "") + Reasons.explain(reason));
+            if (op === "torrent" && !tired.includes(src)) {
+                tired = tired.concat([src]);
+                passOn();
+            }
+            // The rest went well, and has said so or will.
+            if (op === "lookups")
+                enough(false);
+            else if (op === "lookup" && lookupForm)
+                lookupForm.told(src, [], Reasons.explain(reason));
+            else if (op === "cover") {
+                // The names can be taken back, and why the cover is missing is still said.
+                const why = message;
+                renew(JSON.parse(src), "");
+                message = why;
+            }
+            else
+                stumbled = true;
             if (op === "read" && book && !doc.count)
                 back();
         }
+        // One sentence when all of it is done, unless something else needs saying.
+        function onWorkingChanged() {
+            if (backend.working.some(op => op !== "lookups"))
+                return;
+            const fresh = gained > 0 && !refreshing;
+            if (gained > 0 && !stumbled)
+                notify(qsTr("%n added", "", gained));
+            else if (gained === 0 && !stumbled)
+                notify(refreshing ? qsTr("No new episodes") : qsTr("Already in the library"));
+            gained = -1;
+            found = 0;
+            stumbled = false;
+            if (fresh && lookOnline)
+                lookUpAll(true);
+        }
         function onResult(op, src, data) {
+            if (op === "lookups") {
+                if (data.total)
+                    looking = data;
+                if (data.looked)
+                    noted.push(data.looked);
+                if (data.details) {
+                    renewing = renewing.concat(data.details);
+                    if (renewing.length > 7)
+                        renewSome();
+                }
+                if (data.finished)
+                    enough(true);
+                return;
+            }
+            if (data.answers) {
+                if (lookupForm)
+                    lookupForm.told(src, data.answers, "", data.asked);
+                return;
+            }
+            if (data.cover) {
+                renew(JSON.parse(src), data.cover);
+                return;
+            }
+            if (data.found !== undefined) {
+                found = data.found;
+                return;
+            }
             if (data.synced) {
                 applySync(data);
                 return;
             }
             if (data.saved) {
-                notify(qsTr("Backup saved"));
+                if (data.left.length) {
+                    leftOut.names = data.left;
+                    leftOut.open();
+                } else {
+                    notify(qsTr("Backup saved"));
+                }
                 return;
             }
             if (data.choices) {
@@ -1105,23 +1807,34 @@ ApplicationWindow {
                 choices.open();
             } else if (data.offline) {
                 backend.save("offline" + data.key, data.offline);
+                revision++;
                 notify(qsTr("Available offline"));
             } else if (data.rows) {
                 if (op === "torrent") {
                     forgetTransfer();
-                    nextJob.restart();
+                    if (pending.some(src => !tired.includes(src)))
+                        nextJob.restart();
                 }
-                if (data.rows.length) {
+                // What comes on its own, or adds to what is here, must not
+                // take anyone away from what they are looking at.
+                const opened = op === "scan" && data.rows.length === 1 && src === data.rows[0].key;
+                refreshing = op === "feed";
+                if (op === "torrent")
+                    notify(qsTr("%n added", "", data.added));
+                else if (!opened)
+                    gained = Math.max(gained, 0) + data.added;
+                if (data.rows.length && op !== "torrent" && (op !== "feed" || data.added === data.rows.length)) {
+                    shelf.keep();
                     tab = data.rows[0].kind;
-                    if (op !== "cover" && op !== "torrent") {
-                        home = false;
-                        settingsOpen = false;
-                    }
+                    home = false;
+                    settingsOpen = false;
+                    onlyFeed = "";
+                    search.clear();
                 }
-                search.clear();
-                if (op === "scan" && data.rows.length === 1 && src === data.rows[0].key)
-                    openItem(data.rows[0]);
+                if (opened)
+                    openFrom(library.find(row => row.key === src), false);
             } else if (op === "read" && book && book.key === src) {
+                const turned = !!doc.image;
                 doc = data;
                 if (doc.chunks) {
                     cachedKey = backend.fingerprint(src);
@@ -1129,7 +1842,14 @@ ApplicationWindow {
                 }
                 page = Math.max(0, Math.min(page, data.count - 1));
                 arrive();
-                restore.restart();
+                // The next picture has the size of the one before, so its place is known.
+                // Later, it would undo a wheel that has already moved it.
+                if (turned) {
+                    restore.stop();
+                    restore.triggered();
+                } else {
+                    restore.restart();
+                }
             } else if (op === "chapters" && track && track.key === src) {
                 chapters = data.chapters;
                 if (data.art) {
@@ -1150,18 +1870,52 @@ ApplicationWindow {
         readonly property int duration: 0
         readonly property bool playing: false
         readonly property real playbackRate: 1
+        readonly property int mediaStatus: MediaPlayer.NoMedia
+        function stop() {}
     }
     Loader {
         id: audioEngine
         active: false
         sourceComponent: MediaPlayer {
-            audioOutput: AudioOutput {
+            // Qt keeps the way to the speakers open while paused, and them awake
+            // with silence. After a few seconds it is let go until the next play.
+            property bool resting: false
+            readonly property AudioOutput speakers: AudioOutput {
                 objectName: "output"
                 muted: win.muteForTest
+                volume: fade
             }
-            onErrorOccurred: (error, description) => notify(description)
-            onPlaybackStateChanged: if (playbackState === MediaPlayer.PausedState)
-                remember()
+            readonly property Timer rest: Timer {
+                interval: 4000
+                running: playbackState === MediaPlayer.PausedState
+                onTriggered: resting = true
+            }
+            audioOutput: resting ? null : speakers
+            playbackRate: pace
+            // Seen at once, or a jump to just before the end would look like one past it.
+            onPositionChanged: () => {
+                if (dry && playing && resumeMs < 0 && Math.abs(position - dryAt) > 250)
+                    dry = false;
+                if (sleepPick < 0 && playing)
+                    sleep.follow();
+            }
+            onErrorOccurred: () => {
+                if (track && track.kind === 2) {
+                    if (resumeMs >= 0)
+                        lineDown();
+                    else if (!drain.running)
+                        drain.start();
+                } else
+                    notify(qsTr("Can't play this file. It may be moved or damaged"));
+            }
+            onPlaybackStateChanged: {
+                if (playbackState !== MediaPlayer.PausedState)
+                    resting = false;
+                if (playbackState === MediaPlayer.PausedState)
+                    remember();
+                else if (playbackState === MediaPlayer.PlayingState && !sleepPick)
+                    fade = 1;
+            }
             onMediaStatusChanged: {
                 if ((mediaStatus === MediaPlayer.LoadedMedia || mediaStatus === MediaPlayer.BufferedMedia) && resumeMs >= 0) {
                     if (resumeMs > 0 && (duration <= 0 || resumeMs < duration - 1000))
@@ -1173,12 +1927,17 @@ ApplicationWindow {
                     backend.save("audio" + track.key, 0);
                     backend.save("progress" + track.key, "✓");
                     resumeMs = 0;
-                    const rows = backend.library.filter(r => r.kind === 1).sort((a, b) => a.key.localeCompare(b.key, undefined, {
+                    const rows = kinds[1].slice().sort((a, b) => a.key.localeCompare(b.key, undefined, {
                             numeric: true
                         }));
                     let i = rows.findIndex(r => r.key === track.key);
                     let next = rows[i + 1];
-                    if (i >= 0 && track.kind === 1 && next && next.kind === 1 && next.key.slice(0, next.key.lastIndexOf("/")) === track.key.slice(0, track.key.lastIndexOf("/")))
+                    if (!(i >= 0 && track.kind === 1 && next && next.kind === 1 && next.key.slice(0, next.key.lastIndexOf("/")) === track.key.slice(0, track.key.lastIndexOf("/"))))
+                        next = null;
+                    if (sleepPick < 0 && (--sleepEnds < 1 || !next)) {
+                        nod();
+                        afterSleep = next;
+                    } else if (next)
                         Qt.callLater(() => openItem(next));
                 }
             }
@@ -1187,11 +1946,20 @@ ApplicationWindow {
     // A plain frame. The style draws its own with a shader, which leaves
     // nothing behind the text where graphics are rendered in software.
     component Sheet: Dialog {
-        Overlay.modal: Rectangle { color: "#99000000" }
+        Overlay.modal: Shade { color: "#99000000" }
         background: Rectangle {
             color: win.color
             border.color: line
             radius: Math.min(10, theme.radius + 6)
+        }
+        Component.onCompleted: {
+            if (footer)
+                footer.background = null;
+        }
+        onAboutToShow: {
+            const no = standardButton(Dialog.Cancel);
+            if (no)
+                no.text = qsTr("Cancel");
         }
         header: Label {
             visible: !!text
@@ -1202,6 +1970,21 @@ ApplicationWindow {
             bottomPadding: 0
             font.pixelSize: 22
         }
+    }
+    // The same for a menu.
+    component Choices: Menu {
+        background: Rectangle {
+            implicitWidth: 200
+            implicitHeight: 48
+            color: win.color
+            border.color: line
+            radius: Math.min(8, theme.radius + 4)
+        }
+    }
+    // Enter chooses here too, not only the space bar.
+    component MenuChoice: MenuItem {
+        Keys.onReturnPressed: click()
+        Keys.onEnterPressed: click()
     }
     Sheet {
         id: help
@@ -1226,7 +2009,7 @@ ApplicationWindow {
                 rowSpacing: 9
                 columnSpacing: 22
                 Repeater {
-                    model: ["Ctrl+M", qsTr("Compact reader"), "Ctrl+H", qsTr("Home"), "Ctrl+P", qsTr("Now playing"), "Ctrl+O", qsTr("Add files"), "Ctrl+Shift+O", qsTr("Folder"), "Ctrl+L", qsTr("Sources"), "Ctrl+1 / 2 / 3", qsTr("Books") + " · " + qsTr("Audiobooks") + " · " + qsTr("Podcasts"), "Ctrl+F", qsTr("Search"), "Ctrl+G", qsTr("List") + " / " + qsTr("Grid"), "Ctrl+D", qsTr("Bookmark or highlight"), "Ctrl+T / Ctrl+B", qsTr("Contents") + " · " + qsTr("Bookmarks"), "Ctrl+E", qsTr("Text and colors"), "←  →", qsTr("Previous or next page"), "Ctrl+Space", qsTr("Play or pause"), "F11", qsTr("Full screen"), "Ctrl+Q", qsTr("Quit")]
+                    model: ["Ctrl+M", qsTr("Compact reader"), "Ctrl+Alt+← → ↑ ↓", qsTr("Move the panel, Shift resizes it"), "Ctrl+Alt+Home", qsTr("Put the panel back"), "Ctrl+H", qsTr("Home"), "Ctrl+P", qsTr("Now playing"), "Ctrl+O", qsTr("Add files"), "Ctrl+Shift+O", qsTr("Folder"), "Ctrl+L", qsTr("Sources"), "Ctrl+1 / 2 / 3", qsTr("Books") + " · " + qsTr("Audiobooks") + " · " + qsTr("Podcasts"), "Ctrl+F", qsTr("Search"), "Ctrl+G", qsTr("List") + " / " + qsTr("Grid"), "Delete", qsTr("Remove from library"), "Ctrl+Z", qsTr("Undo"), "Ctrl+D", qsTr("Bookmark or highlight"), "Ctrl+T / Ctrl+B", qsTr("Contents") + " · " + qsTr("Bookmarks"), "Ctrl+E", qsTr("Text and colors"), "←  →", qsTr("Previous or next page"), "Ctrl+Space", qsTr("Play or pause"), "Ctrl+J", qsTr("Extend the sleep timer"), "F11", qsTr("Full screen"), "Ctrl+Q", qsTr("Quit")]
                     Caption {
                         required property string modelData
                         required property int index
@@ -1242,8 +2025,7 @@ ApplicationWindow {
         parentWindow: compact ? pocket : win
         fileMode: Pick.FileDialog.OpenFiles
         onAccepted: {
-            for (let url of selectedFiles)
-                importPath(backend.path(url));
+            importAll(selectedFiles);
         }
     }
     Pick.FolderDialog {
@@ -1256,13 +2038,6 @@ ApplicationWindow {
         parentWindow: compact ? pocket : win
         title: qsTr("Choose a folder your devices share")
         onAccepted: shareWith(backend.path(selectedFolder))
-    }
-    DropArea {
-        anchors.fill: parent
-        onDropped: drop => {
-            for (let url of drop.urls)
-                importPath(backend.path(url));
-        }
     }
     Sheet {
         id: restoreDialog
@@ -1282,6 +2057,7 @@ ApplicationWindow {
     }
     Pick.FileDialog {
         id: exportDialog
+        objectName: "exportDialog"
         parentWindow: compact ? pocket : win
         fileMode: Pick.FileDialog.SaveFile
         defaultSuffix: "zip"
@@ -1293,6 +2069,8 @@ ApplicationWindow {
                         marks: JSON.parse(backend.get("marks" + r.key, "[]")),
                         page: Number(backend.get("page" + r.key, 0)),
                         audio: Number(backend.get("audio" + r.key, 0)),
+                        progress: backend.get("progress" + r.key, ""),
+                        pos: JSON.parse(backend.get("pos" + r.key, "") || "{}"),
                         cues: JSON.parse(backend.get("cue" + r.key, "[]")),
                         offset: Number(backend.get("offset" + r.key, 0))
                     }
@@ -1303,8 +2081,45 @@ ApplicationWindow {
             }), 0);
         }
     }
+    // Stays until it is read, as something may need to be found again.
+    Sheet {
+        id: leftOut
+        objectName: "leftOut"
+        property var names: []
+        parent: stage
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(460, stage.width - 28)
+        title: qsTr("The backup is incomplete")
+        standardButtons: Dialog.Ok
+        contentItem: ColumnLayout {
+            spacing: 14
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("%n files could not be read and were left out. Everything else is saved.", "", leftOut.names.length)
+            }
+            ListView {
+                objectName: "leftNames"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, stage.height - 320)
+                clip: true
+                model: leftOut.names
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Caption {
+                    required property string modelData
+                    width: ListView.view.width - 14
+                    text: modelData
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    bottomPadding: 6
+                }
+            }
+        }
+    }
     Sheet {
         id: link
+        objectName: "link"
         parent: stage
         modal: true
         anchors.centerIn: parent
@@ -1314,6 +2129,7 @@ ApplicationWindow {
         onRejected: secret.clear()
         onOpened: address.forceActiveFocus()
         contentItem: ColumnLayout {
+            spacing: 14
             ComboBox {
                 id: method
                 Layout.fillWidth: true
@@ -1356,10 +2172,11 @@ ApplicationWindow {
                     secret: secret.text
                 }), 0);
                 secret.clear();
-            } else if (s.startsWith("magnet:"))
-                importPath(s);
+            } else if (/^magnet:/i.test(s) || method.currentIndex === 0 || (method.currentIndex === 1 && /^https?:\/\//i.test(s)))
+                // The search by name also takes the address of a feed.
+                followLink(s);
             else
-                backend.run(["feed", "discover", "catalog"][method.currentIndex], s, 0);
+                backend.run(method.currentIndex === 1 ? "discover" : "catalog", s, 0);
             address.clear();
         }
     }
@@ -1376,12 +2193,15 @@ ApplicationWindow {
         contentItem: ListView {
             clip: true
             model: choices.entries
+            activeFocusOnTab: true
             ScrollBar.vertical: ScrollBar {}
             delegate: ItemDelegate {
+                highlighted: ListView.isCurrentItem && ListView.view.activeFocus
                 required property var modelData
                 width: ListView.view.width
+                text: modelData.title
                 contentItem: Caption {
-                    text: modelData.title
+                    text: parent.text
                 }
                 onClicked: {
                     choices.close();
@@ -1398,6 +2218,7 @@ ApplicationWindow {
     }
     Sheet {
         id: finder
+        objectName: "finder"
         parent: stage
         modal: true
         anchors.centerIn: parent
@@ -1406,26 +2227,37 @@ ApplicationWindow {
         title: qsTr("Find text or jump to a section")
         property var matches: []
         function collect() {
-            let term = query.text.trim().toLowerCase();
-            let rows = [];
+            const term = query.text.trim();
+            const rows = [];
             if (doc.count) {
-                let number = Number(term);
-                if (Number.isInteger(number) && number > 0 && number <= doc.count)
+                // The number on the page, or that of a part where none is shown.
+                const number = Number(term);
+                if (Number.isInteger(number) && number > 0 && number <= (paged && reader ? reader.total : doc.count))
                     rows.push({
                         part: number - 1,
+                        number: number,
                         pos: 0,
-                        label: "→ " + number
+                        length: 0,
+                        label: ""
                     });
                 if (doc.chunks) {
+                    // A line may break between any two words, and a keyboard has only
+                    // the plain quotes.
+                    const words = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+").replace(/['’‘]/g, "['’‘]").replace(/["“”„]/g, "[\"“”„]"), "gi");
                     for (let i = 0; i < doc.count && rows.length < 1000; i++) {
-                        let text = doc.chunks[i];
-                        let pos = term ? text.toLowerCase().indexOf(term) : 0;
-                        if (pos >= 0)
+                        const text = doc.chunks[i];
+                        words.lastIndex = 0;
+                        for (let hit; rows.length < 1000 && (hit = words.exec(text));) {
                             rows.push({
                                 part: i,
-                                pos: pos,
-                                label: text.slice(Math.max(0, pos - 18), pos + 96).replace(/\s+/g, " ")
+                                pos: hit.index,
+                                length: hit[0].length,
+                                label: text.slice(Math.max(0, hit.index - 18), hit.index + 96).replace(/\s+/g, " ")
                             });
+                            // Without a word to look for, the parts are listed.
+                            if (!hit[0])
+                                break;
+                        }
                     }
                 }
             }
@@ -1435,6 +2267,14 @@ ApplicationWindow {
             if (!row)
                 return;
             close();
+            if (paged) {
+                if (row.number)
+                    reader.goTo(row.number);
+                else
+                    openAt(row.part, row.pos, row.length);
+                focusText();
+                return;
+            }
             turn(row.part - page);
             anchorChar = row.pos;
             restore.fraction = 0;
@@ -1466,12 +2306,15 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 model: finder.matches
                 clip: true
+                activeFocusOnTab: true
                 ScrollBar.vertical: ScrollBar {}
                 delegate: ItemDelegate {
+                    highlighted: ListView.isCurrentItem && ListView.view.activeFocus
+                    objectName: "found"
                     required property var modelData
                     width: ListView.view.width
                     contentItem: Caption {
-                        text: (modelData.part + 1) + "   " + modelData.label
+                        text: modelData.number ? "→ " + modelData.number : (paged && reader ? reader.numberOf(modelData.part, modelData.pos) : modelData.part + 1) + "   " + modelData.label
                     }
                     onClicked: finder.jumpTo(modelData)
                 }
@@ -1480,6 +2323,7 @@ ApplicationWindow {
     }
     Sheet {
         id: consent
+        objectName: "consent"
         parent: stage
         implicitHeight: 268
         property string src
@@ -1496,7 +2340,7 @@ ApplicationWindow {
     }
     readonly property var names: [qsTr("Books"), qsTr("Audiobooks"), qsTr("Podcasts"), qsTr("Home"), qsTr("Settings")]
     readonly property var glyphs: ["󰂺", "", "", "", ""]
-    readonly property var counts: [0, 1, 2].map(k => backend.library.filter(r => r.kind === k).length)
+    readonly property var counts: kinds.map(rows => rows.length)
     // A button reached with Tab keeps Space for itself.
     readonly property bool onButton: !!(compact ? pocket : win).activeFocusControl?.visualFocus
     readonly property int route: settingsOpen ? 4 : home ? 3 : tab
@@ -1547,7 +2391,7 @@ ApplicationWindow {
                 anchors.horizontalCenter: parent.horizontalCenter
                 text: parent.parent.text
                 font.pixelSize: 13
-                color: dim
+                color: faint
             }
         }
     }
@@ -1555,6 +2399,7 @@ ApplicationWindow {
         id: recent
         required property var row
         Keys.onReturnPressed: click()
+        Accessible.name: [row.title, row.author].filter(part => part).join(", ")
         Layout.fillWidth: true
         implicitHeight: Math.max(88, copy.implicitHeight + 24)
         background: Rectangle {
@@ -1566,10 +2411,8 @@ ApplicationWindow {
                 color: line
             }
         }
-        property string status: {
-            let tick = revision;
-            return backend.get("progress" + row.key, row.ext);
-        }
+        readonly property string status: statusOf(row)
+        readonly property real share: shareOf(row)
         onClicked: openItem(row)
         contentItem: Item {
             Rectangle {
@@ -1610,18 +2453,18 @@ ApplicationWindow {
                 }
                 Caption {
                     width: parent.width
-                    text: recent.row.author + "   ·   " + recent.status
+                    text: [recent.status, aboutOf(recent.row)].filter(part => part).join("  ·  ")
                     font.pixelSize: 13
-                    color: dim
+                    color: faint
                 }
                 Rectangle {
+                    visible: recent.share > 0
                     height: 2
                     width: parent.width
                     color: line
                     Rectangle {
                         height: 2
-                        width: parent.width * Math.min(1, (parseFloat(recent.status) || 0) / 100)
-                        visible: recent.status.endsWith("%")
+                        width: parent.width * recent.share
                         color: lime
                     }
                 }
@@ -1711,14 +2554,24 @@ ApplicationWindow {
         font.pixelSize: 14
         leftPadding: narrow ? 5 : 10
         rightPadding: narrow ? 5 : 10
-        implicitWidth: Math.max(narrow ? 34 : 40, contentItem.implicitWidth + leftPadding + rightPadding + 6)
-        implicitHeight: 40
+        implicitWidth: Math.max(44, contentItem.implicitWidth + leftPadding + rightPadding + 6)
+        implicitHeight: 44
         Material.roundedScale: theme.radius
         property string tip: ""
         ToolTip.visible: tip && hovered && !touched
         ToolTip.delay: 500
         ToolTip.text: tip
         Accessible.name: tip || text
+    }
+    component Shade: Item {
+        property alias color: shade.color
+        Rectangle {
+            id: shade
+            x: stage.x
+            y: stage.y
+            width: stage.width
+            height: stage.height
+        }
     }
     // An icon button, large enough for a finger.
     component Glyph: Action {
@@ -1733,39 +2586,40 @@ ApplicationWindow {
         id: jacket
         property var row: null
         readonly property bool large: width > 90
-        color: ["#28474d", "#5a3529", "#34375c", "#4a4028", "#553045"][Array.from(row ? row.title : "").reduce((v, c) => (v * 31 + c.charCodeAt(0)) % 5, 0)]
+        color: clothOf(row)
         radius: 3
         clip: true
         Caption {
             anchors.centerIn: parent
-            width: parent.width - (jacket.large ? 24 : 6)
-            text: jacket.row ? jacket.large ? jacket.row.title : glyphs[jacket.row.kind] : ""
+            width: parent.width - 24
+            visible: jacket.large
+            text: jacket.row && jacket.large ? jacket.row.title : ""
             wrapMode: Text.Wrap
             maximumLineCount: 4
             horizontalAlignment: Text.AlignHCenter
-            font.family: jacket.large ? "serif" : icons
-            font.pixelSize: jacket.large ? Math.max(15, Math.round(jacket.width / 9)) : 18
+            font.family: "serif"
+            font.pixelSize: Math.max(15, Math.round(jacket.width / 9))
             color: "#fff0d6"
         }
+        // Its own item, as a symbol shown for a moment in the title's font has Qt look through every font.
         Caption {
-            visible: jacket.large
-            anchors { bottom: parent.bottom; bottomMargin: 12; horizontalCenter: parent.horizontalCenter }
+            x: Math.round((jacket.width - width) / 2)
+            y: jacket.large ? jacket.height - height - 12 : Math.round((jacket.height - height) / 2)
             text: jacket.row ? glyphs[jacket.row.kind] : ""
             font.family: icons
-            font.pixelSize: 15
-            color: "#b3fff0d6"
+            font.pixelSize: jacket.large ? 15 : 18
+            color: jacket.large ? "#b3fff0d6" : "#fff0d6"
         }
         Image {
             anchors.fill: parent
             source: jacket.row ? coverOf(jacket.row) : ""
-            sourceSize.width: 400
+            sourceSize.width: Math.max(400, Math.ceil(jacket.width * Screen.devicePixelRatio / 200) * 200)
             asynchronous: true
             fillMode: Image.PreserveAspectCrop
         }
     }
     component Meter: Rectangle {
-        property string status: ""
-        readonly property real share: status === "✓" ? 1 : status.endsWith("%") ? Math.min(1, (parseFloat(status) || 0) / 100) : 0
+        property real share: 0
         implicitHeight: 3
         radius: 1.5
         color: line
@@ -1781,17 +2635,23 @@ ApplicationWindow {
         id: entryButton
         property var row: null
         property bool current: false
-        readonly property string status: row ? progressOf(row) : ""
+        // Looked up once, as a shelf has many of these.
+        readonly property string progress: row ? progressOf(row) : ""
+        readonly property real share: row ? shareOf(row, progress) : 0
+        readonly property string status: row ? statusOf(row, progress, share) : ""
+        readonly property string about: row ? aboutOf(row) : ""
+        readonly property bool playing: !!row && !!track && track.key === row.key
         padding: 0
         hoverEnabled: true
-        Accessible.name: row ? row.title + ", " + row.author : ""
-        onClicked: openItem(row)
-        onPressAndHold: itemMenu.ask(row, entryButton, pressX, pressY)
+        Accessible.name: row ? [row.title, about, share === 1 ? qsTr("Finished") : status].filter(part => part).join(", ") : ""
+        onClicked: openFrom(row, entryButton)
+        onPressAndHold: ask(row, entryButton, pressX, pressY)
         Keys.onReturnPressed: click()
-        Keys.onMenuPressed: itemMenu.ask(row, entryButton, width / 2, 40)
+        Keys.onMenuPressed: ask(row, entryButton, width / 2, 40)
         TapHandler {
             acceptedButtons: Qt.RightButton
-            onTapped: point => itemMenu.ask(entryButton.row, entryButton, point.position.x, point.position.y)
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus // a finger has no buttons, and would always ask
+            onTapped: point => ask(entryButton.row, entryButton, point.position.x, point.position.y)
         }
         Glyph {
             z: 2
@@ -1804,7 +2664,7 @@ ApplicationWindow {
                 radius: 6
                 color: Qt.alpha(win.color, 0.82)
             }
-            onClicked: itemMenu.ask(entryButton.row, this, 0, height)
+            onClicked: ask(entryButton.row, this, 0, height)
         }
     }
     component Card: Entry {
@@ -1827,6 +2687,24 @@ ApplicationWindow {
                 border.width: card.current || card.visualFocus ? 3 : 1
                 border.color: card.current || card.visualFocus || card.hovered ? lime : line
             }
+            // Read or heard. A full line looks much like an almost full one.
+            Loader {
+                active: card.share === 1
+                anchors { right: front.right; bottom: front.bottom; margins: 8 }
+                sourceComponent: Rectangle {
+                    width: 26
+                    height: 26
+                    radius: 13
+                    color: lime
+                    Text {
+                        anchors.centerIn: parent
+                        text: "󰄬"
+                        font.family: icons
+                        font.pixelSize: 17
+                        color: limeInk
+                    }
+                }
+            }
             Column {
                 anchors { left: parent.left; right: parent.right; top: front.bottom; topMargin: 9 }
                 spacing: 2
@@ -1835,18 +2713,19 @@ ApplicationWindow {
                     text: card.row ? card.row.title : ""
                     font.bold: true
                     font.pixelSize: 14
+                    color: card.playing ? lime : ink
                 }
                 Caption {
                     width: parent.width
                     text: card.row ? card.row.author : ""
-                    color: dim
+                    color: faint
                     font.pixelSize: 13
                 }
                 Item { width: 1; height: 3 }
                 Meter {
-                    visible: share > 0
+                    visible: share > 0 && share < 1
                     width: parent.width
-                    status: card.status
+                    share: card.share
                 }
             }
         }
@@ -1873,33 +2752,36 @@ ApplicationWindow {
                 Caption {
                     width: parent.width
                     text: listRow.row ? listRow.row.title : ""
+                    wrapMode: listRow.row && listRow.row.kind === 2 ? Text.Wrap : Text.NoWrap
+                    maximumLineCount: 2
                     font.bold: true
                     font.pixelSize: 15
+                    color: listRow.playing ? lime : listRow.share === 1 ? faint : ink
                 }
                 Caption {
                     width: parent.width
-                    text: listRow.row ? listRow.row.author : ""
-                    color: dim
+                    text: listRow.about
+                    color: faint
                     font.pixelSize: 13
                 }
             }
             Column {
                 id: outcome
                 anchors { right: parent.right; rightMargin: 58; verticalCenter: parent.verticalCenter }
-                width: listRow.width < 560 ? 62 : 110
+                width: Math.max(said.implicitWidth, listRow.share > 0 && listRow.share < 1 ? 62 : 0)
                 spacing: 5
                 Caption {
-                    width: parent.width
-                    horizontalAlignment: Text.AlignRight
-                    text: listRow.status || (listRow.row ? listRow.row.ext : "")
-                    color: listRow.status ? lime : dim
-                    font.family: "monospace"
-                    font.pixelSize: 12
+                    id: said
+                    anchors.right: parent.right
+                    text: listRow.share === 1 && !listRow.playing ? "󰄬" : listRow.status || (listRow.row && listRow.row.kind !== 2 ? listRow.row.ext : "")
+                    color: listRow.status ? lime : faint
+                    font.family: listRow.share === 1 && !listRow.playing ? icons : "monospace"
+                    font.pixelSize: listRow.share === 1 && !listRow.playing ? 19 : 12
                 }
                 Meter {
-                    visible: share > 0
+                    visible: share > 0 && share < 1
                     width: parent.width
-                    status: listRow.status
+                    share: listRow.share
                 }
             }
         }
@@ -1967,7 +2849,7 @@ ApplicationWindow {
                 textFormat: Text.PlainText
                 font.family: icons
                 font.pixelSize: 20
-                color: sideItem.chosen || sideItem.framed ? lime : dim
+                color: sideItem.chosen || sideItem.framed ? lime : faint
             }
             Caption {
                 anchors.left: parent.left
@@ -1987,7 +2869,7 @@ ApplicationWindow {
                 text: wide ? sideItem.trailing : ""
                 font.family: "monospace"
                 font.pixelSize: 12
-                color: dim
+                color: faint
             }
         }
     }
@@ -2026,93 +2908,379 @@ ApplicationWindow {
             }
         }
     }
+    // The menus are made when first asked for.
     component RateButton: Action {
+        id: rateButton
+        objectName: "speed"
+        property Menu menu: null
         implicitHeight: 44
-        text: player.playbackRate + "×"
+        text: pace + "×"
         tip: qsTr("Playback speed")
-        onClicked: rates.popup(this, 0, -rates.height)
-        Menu {
+        onClicked: {
+            menu = menu || rates.createObject(rateButton);
+            menu.popup(rateButton, 0, -menu.height);
+        }
+        Component {
             id: rates
-            Repeater {
-                model: [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5]
-                MenuItem {
-                    required property real modelData
-                    text: modelData + "×"
-                    font.bold: Math.abs(player.playbackRate - modelData) < 0.01
-                    onTriggered: player.playbackRate = modelData
+            Choices {
+                Repeater {
+                    model: [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5]
+                    MenuChoice {
+                        required property real modelData
+                        text: modelData + "×"
+                        font.bold: Math.abs(pace - modelData) < 0.01
+                        onTriggered: pace = modelData
+                    }
                 }
             }
         }
     }
     component SleepButton: Action {
+        id: sleepButton
+        objectName: "sleep"
+        property Menu menu: null
         implicitHeight: 44
-        text: sleepMinutes ? sleepMinutes + " min" : "󰖔"
-        font.family: sleepMinutes ? Qt.application.font.family : icons
-        font.pixelSize: sleepMinutes ? 14 : 19
+        readonly property bool counting: !!sleepPick && sleepLeft >= 0
+        text: !counting ? "󰖔" : sleepBeyond ? Math.ceil(sleepLeft / 60000) + " min +" : sleepLeft > 60000 ? Math.ceil(sleepLeft / 60000) + " min" : Math.ceil(sleepLeft / 1000) + " s"
+        font.family: counting ? Qt.application.font.family : icons
+        font.pixelSize: counting ? 14 : 19
         tip: qsTr("Sleep timer")
-        onClicked: naps.popup(this, 0, -naps.height)
-        Menu {
+        onClicked: {
+            menu = menu || naps.createObject(sleepButton);
+            menu.popup(sleepButton, 0, -menu.height);
+        }
+        Component {
             id: naps
-            Repeater {
-                model: [0, 15, 30, 45, 60, 90]
-                MenuItem {
-                    required property int modelData
-                    text: modelData ? modelData + " min" : qsTr("Off")
-                    font.bold: sleepMinutes === modelData
-                    onTriggered: sleepMinutes = modelData
+            Choices {
+                Repeater {
+                    model: [0, -1, 15, 30, 45, 60, 90]
+                    MenuChoice {
+                        required property int modelData
+                        text: modelData > 0 ? modelData + " min" : !modelData ? qsTr("Off") : track && track.kind === 2 ? qsTr("End of episode") : qsTr("End of chapter")
+                        font.bold: sleepPick === modelData
+                        onTriggered: bed(modelData)
+                    }
                 }
             }
         }
     }
-    Menu {
-        id: itemMenu
-        objectName: "itemMenu"
-        parent: stage
-        property var row: null
-        // Where it was asked for. A finger or a key doesn't move the cursor.
-        function ask(entry, from, x, y) {
-            row = entry;
-            const at = from.mapToItem(stage, x, y);
-            popup(stage, at.x, at.y);
-        }
-        MenuItem {
-            text: itemMenu.row && itemMenu.row.kind > 0 ? qsTr("Play") : qsTr("Read")
-            onTriggered: openItem(itemMenu.row)
-        }
-        MenuItem {
-            text: itemMenu.row && itemMenu.row.kind === 2 ? qsTr("Download episode") : qsTr("Find cover on Open Library")
-            onTriggered: backend.run(itemMenu.row.kind === 2 ? "offline" : "cover", JSON.stringify(itemMenu.row), 0)
-        }
-        MenuSeparator {}
-        MenuItem {
-            text: qsTr("Remove from library")
-            onTriggered: backend.remove(itemMenu.row.key)
+    // Made when first asked for, as above.
+    property Menu askMenu: null
+    function ask(row, from, x, y) {
+        askMenu = askMenu || askMaker.createObject(win);
+        askMenu.ask(row, from, x, y);
+    }
+    Component {
+        id: askMaker
+        Choices {
+            id: itemMenu
+            objectName: "itemMenu"
+            parent: stage
+            property var row: null
+            // Where it was asked for. A finger or a key doesn't move the cursor.
+            function ask(entry, from, x, y) {
+                row = entry;
+                const at = from.mapToItem(stage, x, y);
+                popup(stage, at.x, at.y);
+            }
+            component Offer: MenuChoice { height: visible ? implicitHeight : 0 }
+            readonly property bool episode: !!row && row.kind === 2
+            width: 300
+            Offer {
+                text: itemMenu.row && itemMenu.row.kind > 0 ? qsTr("Play") : qsTr("Read")
+                onTriggered: openItem(itemMenu.row)
+            }
+            Offer {
+                readonly property bool done: !!itemMenu.row && finished(itemMenu.row)
+                text: done ? qsTr("Mark as not finished") : qsTr("Mark as finished")
+                onTriggered: setFinished(itemMenu.row, !done)
+            }
+            Offer {
+                visible: !itemMenu.episode
+                text: qsTr("Edit title and creator…")
+                onTriggered: editDetails(itemMenu.row)
+            }
+            Offer {
+                visible: !itemMenu.episode || (revision >= 0 && !kept(itemMenu.row))
+                text: itemMenu.episode ? qsTr("Download episode") : qsTr("Find title and cover online…")
+                onTriggered: itemMenu.episode ? backend.run("offline", JSON.stringify(itemMenu.row), 0) : lookUp(itemMenu.row)
+            }
+            Offer {
+                visible: itemMenu.episode && revision >= 0 && !!kept(itemMenu.row)
+                text: qsTr("Delete download")
+                onTriggered: dropDownload(itemMenu.row)
+            }
+            MenuSeparator {}
+            // One episode would be back with the next refresh.
+            Offer {
+                readonly property bool show: itemMenu.episode && !!itemMenu.row.feed
+                text: show ? qsTr("Stop following %1").arg(itemMenu.row.author) : qsTr("Remove from library")
+                onTriggered: show ? unfollow(itemMenu.row.feed) : leaveOut(itemMenu.row)
+            }
         }
     }
-    Menu {
-        id: addMenu
-        parent: stage
-        width: 300
-        MenuItem { text: qsTr("Add files"); onTriggered: files.open() }
-        MenuItem { text: qsTr("Folder"); onTriggered: folder.open() }
-        MenuSeparator {}
-        MenuItem {
-            text: qsTr("Podcast, feed or link")
-            onTriggered: {
-                method.currentIndex = 0;
-                link.open();
+    // Made when it is asked for, so the start doesn't wait for it.
+    property Dialog detailsForm: null
+    function editDetails(row) {
+        detailsForm = detailsForm || detailsMaker.createObject(win);
+        detailsForm.edit(row);
+    }
+    Component {
+        id: detailsMaker
+        Sheet {
+            id: details
+            objectName: "details"
+            property var row: null
+            function edit(entry) {
+                row = entry;
+                titleField.text = entry.title;
+                authorField.text = entry.author;
+                open();
+            }
+            parent: stage
+            modal: true
+            anchors.centerIn: parent
+            width: Math.min(460, stage.width - 28)
+            title: qsTr("Edit title and creator")
+            standardButtons: Dialog.Ok | Dialog.Cancel
+            onOpened: {
+                titleField.forceActiveFocus();
+                titleField.selectAll();
+            }
+            contentItem: ColumnLayout {
+                spacing: 14
+                TextField {
+                    id: titleField
+                    objectName: "titleField"
+                    Layout.fillWidth: true
+                    maximumLength: 300
+                    placeholderText: qsTr("Title")
+                    onAccepted: details.accept()
+                }
+                TextField {
+                    id: authorField
+                    Layout.fillWidth: true
+                    maximumLength: 300
+                    placeholderText: qsTr("Creator")
+                    onAccepted: details.accept()
+                }
+            }
+            onAccepted: {
+                const title = titleField.text.trim() || row.title, author = authorField.text.trim();
+                backend.rename(row.key, title, author);
+                if (track && track.key === row.key)
+                    track = Object.assign({}, track, { title: title, author: author });
             }
         }
-        MenuItem {
-            text: "FTP / SMB"
-            onTriggered: {
-                method.currentIndex = 3;
-                link.open();
+    }
+    property Dialog lookupForm: null
+    function lookUp(row) {
+        lookupForm = lookupForm || lookupMaker.createObject(win);
+        lookupForm.look(row);
+    }
+    Component {
+        id: lookupMaker
+        Sheet {
+            id: lookup
+            objectName: "lookup"
+            property var row: null
+            property var files: []
+            property var answers: []
+            property string waiting: ""
+            property string trouble: ""
+            readonly property bool shared: files.length > 1
+            function look(entry) {
+                row = entry;
+                files = parts(entry);
+                words.clear();
+                onlyCover.checked = false;
+                open();
+                send();
+            }
+            function send() {
+                trouble = "";
+                answers = [];
+                waiting = JSON.stringify({ row: { key: row.key, title: row.title, author: row.author, kind: row.kind, shared: shared }, country: country, typed: words.text.trim() });
+                backend.run("lookup", waiting, 0);
+            }
+            // An answer to an earlier question is late.
+            function told(src, found, problem, asked) {
+                if (src !== waiting)
+                    return;
+                waiting = "";
+                answers = found;
+                trouble = problem;
+                if (asked && !words.text)
+                    words.text = (asked.title + " " + asked.author).trim();
+                if (found.length && !words.activeFocus)
+                    hits.forceActiveFocus();
+            }
+            function pick(found) {
+                if (!found)
+                    return;
+                close();
+                const names = shared || onlyCover.checked ? null : { title: found.title, author: found.author || row.author, edited: true };
+                const wish = { keys: files.map(file => file.key), names: names, pictures: found.pictures };
+                // Some catalogs have names only. The cover stays.
+                if (found.pictures.length)
+                    backend.run("cover", JSON.stringify(wish), 0);
+                else
+                    renew(wish, "");
+            }
+            parent: stage
+            modal: true
+            focus: true
+            anchors.centerIn: parent
+            width: Math.min(620, stage.width - 28)
+            height: Math.min(640, stage.height - 28)
+            title: qsTr("Find title and cover")
+            onClosed: waiting = ""
+            contentItem: ColumnLayout {
+                spacing: 10
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    TextField {
+                        id: words
+                        objectName: "lookupWords"
+                        Layout.fillWidth: true
+                        maximumLength: 200
+                        placeholderText: qsTr("Title and creator")
+                        onAccepted: lookup.send()
+                        Keys.onDownPressed: hits.forceActiveFocus()
+                    }
+                    Action {
+                        implicitHeight: 44
+                        text: qsTr("Search")
+                        onClicked: lookup.send()
+                    }
+                }
+                Label {
+                    Layout.fillWidth: true
+                    visible: lookup.shared
+                    text: qsTr("All %n files in this folder get the cover you choose", "", lookup.files.length)
+                    color: win.faint
+                    wrapMode: Text.Wrap
+                }
+                CheckBox {
+                    id: onlyCover
+                    objectName: "onlyCover"
+                    visible: !lookup.shared
+                    text: qsTr("Change only the cover")
+                }
+                Item {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Label {
+                        objectName: "lookupNote"
+                        anchors.centerIn: parent
+                        width: parent.width - 24
+                        visible: !hits.count
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        textFormat: Text.PlainText
+                        color: win.faint
+                        text: lookup.waiting ? qsTr("Searching…") : lookup.trouble || qsTr("No matches. Try other words, such as only the title.")
+                    }
+                    ListView {
+                        id: hits
+                        objectName: "lookupHits"
+                        anchors.fill: parent
+                        clip: true
+                        spacing: 4
+                        model: onlyCover.checked ? lookup.answers.filter(found => found.pictures.length) : lookup.answers
+                        keyNavigationEnabled: true
+                        ScrollBar.vertical: ScrollBar {}
+                        Keys.onReturnPressed: lookup.pick(model[currentIndex])
+                        Keys.onEnterPressed: lookup.pick(model[currentIndex])
+                        delegate: AbstractButton {
+                            id: hit
+                            required property var modelData
+                            required property int index
+                            width: ListView.view.width
+                            height: 116
+                            Accessible.name: modelData.title + ", " + modelData.author
+                            onClicked: lookup.pick(modelData)
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            background: Rectangle {
+                                radius: Math.min(8, theme.radius + 4)
+                                color: hit.down || hit.hovered ? Qt.alpha(lime, 0.08) : "transparent"
+                                border.width: hits.activeFocus && hits.currentIndex === hit.index ? 2 : 0
+                                border.color: lime
+                            }
+                            contentItem: RowLayout {
+                                spacing: 16
+                                Rectangle {
+                                    Layout.leftMargin: 10
+                                    implicitWidth: 68
+                                    implicitHeight: 100
+                                    color: surface
+                                    border.color: line
+                                    Image {
+                                        anchors.fill: parent
+                                        source: hit.modelData.thumb
+                                        asynchronous: true
+                                        sourceSize.height: 100 * Screen.devicePixelRatio
+                                        fillMode: Image.PreserveAspectFit
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.rightMargin: 12
+                                    spacing: 3
+                                    Caption {
+                                        Layout.fillWidth: true
+                                        text: hit.modelData.title
+                                        font.pixelSize: 16
+                                        font.bold: true
+                                        wrapMode: Text.Wrap
+                                        maximumLineCount: 2
+                                    }
+                                    Caption {
+                                        Layout.fillWidth: true
+                                        text: hit.modelData.author
+                                    }
+                                    Caption {
+                                        Layout.fillWidth: true
+                                        text: [hit.modelData.year, hit.modelData.origin, hit.modelData.pictures.length ? "" : qsTr("No cover")].filter(Boolean).join("  ·  ")
+                                        color: win.faint
+                                        font.pixelSize: 13
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        MenuItem { text: "BitTorrent"; onTriggered: torrentMenu.open() }
-        MenuSeparator {}
-        MenuItem { text: qsTr("Transfers"); onTriggered: jobs.open() }
+    }
+    property Menu adding: null
+    Component {
+        id: addMaker
+        Choices {
+            parent: stage
+            width: 300
+            MenuChoice { text: qsTr("Add files"); onTriggered: files.open() }
+            MenuChoice { text: qsTr("Folder"); onTriggered: folder.open() }
+            MenuSeparator {}
+            MenuChoice {
+                text: qsTr("Podcast, feed or link")
+                onTriggered: {
+                    method.currentIndex = 0;
+                    link.open();
+                }
+            }
+            MenuChoice {
+                text: "FTP / SMB"
+                onTriggered: {
+                    method.currentIndex = 3;
+                    link.open();
+                }
+            }
+            MenuChoice { text: "BitTorrent"; onTriggered: torrentMenu.open() }
+            MenuSeparator {}
+            MenuChoice { text: qsTr("Transfers"); onTriggered: jobs.open() }
+        }
     }
     // One setting: what it is, what it does, and what it is set to.
     component Setting: AbstractButton {
@@ -2151,7 +3319,7 @@ ApplicationWindow {
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
                     font.pixelSize: 13
-                    color: dim
+                    color: faint
                 }
             }
             Caption {
@@ -2170,14 +3338,14 @@ ApplicationWindow {
                 implicitHeight: 24
                 radius: 12
                 color: setting.checked ? lime : "transparent"
-                border.color: setting.checked ? lime : dim
+                border.color: setting.checked ? lime : faint
                 Rectangle {
                     x: setting.checked !== setting.mirrored ? parent.width - width - 4 : 4
                     anchors.verticalCenter: parent.verticalCenter
                     width: 16
                     height: 16
                     radius: 8
-                    color: setting.checked ? limeInk : dim
+                    color: setting.checked ? limeInk : faint
                     Behavior on x { NumberAnimation { duration: 90 } }
                 }
             }
@@ -2203,6 +3371,14 @@ ApplicationWindow {
                 onToggled: desktopColors = checked
             }
             Setting {
+                objectName: "bookSetting"
+                text: qsTr("Pages like a book")
+                about: qsTr("Turn pages when you read. Off, the text is one long page to scroll")
+                checkable: true
+                checked: bookMode === 1
+                onToggled: readAs(checked ? 1 : 0)
+            }
+            Setting {
                 text: qsTr("Compact reader")
                 about: qsTr("A small window beside your other work")
                 value: "Ctrl+M"
@@ -2214,6 +3390,31 @@ ApplicationWindow {
                 about: qsTr("How far the skip buttons jump")
                 value: qsTr("%1 s").arg(jump)
                 onClicked: jump = jump === 15 ? 30 : jump === 30 ? 10 : 15
+            }
+            Setting {
+                objectName: "motionSetting"
+                text: qsTr("Moving graphics")
+                about: qsTr("Let the bars in the Bookiro mark follow the voice")
+                checkable: true
+                checked: lively
+                onToggled: motion = checked ? 1 : 0
+            }
+            Kicker { Layout.topMargin: 20; text: qsTr("Library") }
+            Setting {
+                objectName: "lookUpAll"
+                text: qsTr("Find missing titles and covers")
+                about: qsTr("Asks Apple Books and Open Library about what lacks a title or a sharp cover, and the National Library of Norway about Norwegian titles. Only certain matches are used")
+                enabled: !backend.working.includes("lookups")
+                value: looking ? looking.found + " / " + looking.total : ""
+                onClicked: lookUpAll(false)
+            }
+            Setting {
+                objectName: "lookOnline"
+                text: qsTr("Do this for new books")
+                about: qsTr("Sends their titles to Apple and Open Library as you add them, and Norwegian ones to the National Library of Norway")
+                checkable: true
+                checked: lookOnline
+                onToggled: lookOnline = checked
             }
             Kicker { Layout.topMargin: 20; text: qsTr("Sync and backup") }
             Setting {
@@ -2256,8 +3457,29 @@ ApplicationWindow {
         textFormat: Text.PlainText
         elide: Text.ElideRight
     }
+    // As wide for every digit, or the bar beside it would move and be painted again.
+    component Clock: Caption {
+        id: hand
+        property real ms: 0
+        text: clock(ms)
+        Layout.preferredWidth: Math.ceil(Math.max(..."0123456789".split("").map(digit => metrics.boundingRect(text.replace(/\d/g, digit)).right))) + 2
+        FontMetrics {
+            id: metrics
+            font: hand.font
+        }
+    }
     Item {
         id: stage
+        objectName: "stage"
+        EnterKey {}
+        DropArea {
+            anchors.fill: parent
+            onDropped: drop => {
+                // A link can come as an address or as marked text.
+                const text = drop.text.trim();
+                importAll(drop.urls.length ? drop.urls : /^(https?:\/\/|magnet:)\S+$/i.test(text) ? [text] : []);
+            }
+        }
         Shortcut {
             context: Qt.WindowShortcut
             sequence: "Ctrl+P"
@@ -2282,7 +3504,7 @@ ApplicationWindow {
             context: Qt.WindowShortcut
             sequence: "Escape"
             enabled: compact && !book && !search.activeFocus && !nowPlaying.visible && !jobs.visible && !torrentMenu.visible && !link.visible && !help.visible && !choices.visible && !consent.visible
-            onActivated: dismiss()
+            onActivated: hidePanel()
         }
         Shortcut {
             context: Qt.WindowShortcut
@@ -2325,12 +3547,24 @@ ApplicationWindow {
         Shortcut {
             context: Qt.WindowShortcut
             sequence: "Ctrl+G"
+            enabled: tab !== 2
             onActivated: grid = !grid
         }
         Shortcut {
             context: Qt.WindowShortcut
+            sequence: "Ctrl+Z"
+            enabled: !!lastChange && !book && !search.activeFocus
+            onActivated: takeBack()
+        }
+        Shortcut {
+            context: Qt.WindowShortcut
             sequence: "Ctrl+Space"
-            onActivated: toggle()
+            onActivated: playPause()
+        }
+        Shortcut {
+            context: Qt.WindowShortcut
+            sequence: "Ctrl+J"
+            onActivated: stayUp()
         }
         Shortcut {
             context: Qt.WindowShortcut
@@ -2373,7 +3607,9 @@ ApplicationWindow {
             sequence: "Escape"
             enabled: !!book && !nowPlaying.visible && !finder.visible && !help.visible && !typeMenu.visible
             onActivated: {
-                if (side.visible && !docked)
+                if (paged && selecting)
+                    reader.deselect();
+                else if (side.visible && !docked)
                     closePanel();
                 else if (readingOnly)
                     chrome();
@@ -2385,12 +3621,31 @@ ApplicationWindow {
             context: Qt.WindowShortcut
             sequence: "Right"
             enabled: !!book
-            onActivated: scroll(1)
+            onActivated: steer(1)
         }
         Shortcut {
             context: Qt.WindowShortcut
             sequence: "Left"
             enabled: !!book
+            onActivated: steer(-1)
+        }
+        Repeater {
+            model: ["Home", "End", "Ctrl+Home", "Ctrl+End"]
+            Item {
+                id: edge
+                required property string modelData
+                Shortcut {
+                    context: Qt.WindowShortcut
+                    sequence: edge.modelData
+                    enabled: !!book && !finder.visible && !help.visible && !typeMenu.visible && !nowPlaying.visible
+                    onActivated: toEdge(edge.modelData.endsWith("Home") ? -1 : 1, edge.modelData.startsWith("Ctrl"))
+                }
+            }
+        }
+        Shortcut {
+            context: Qt.WindowShortcut
+            sequence: "Shift+Space"
+            enabled: !!book && !onButton && !finder.visible
             onActivated: scroll(-1)
         }
         Shortcut {
@@ -2409,7 +3664,7 @@ ApplicationWindow {
             context: Qt.WindowShortcut
             sequence: "Space"
             enabled: !onButton && !search.activeFocus && !link.visible && !finder.visible
-            onActivated: book ? scroll(1) : toggle()
+            onActivated: book ? scroll(1) : playPause()
         }
         Shortcut {
             context: Qt.WindowShortcut
@@ -2457,13 +3712,28 @@ ApplicationWindow {
         parent: compact ? pocket.contentItem : win.contentItem
         anchors.fill: parent
         focus: true
-        PointHandler {
-            acceptedDevices: PointerDevice.TouchScreen
-            onActiveChanged: touched = true
+        // Above the buttons, as one that takes a touch keeps it from what is beneath.
+        Item {
+            anchors.fill: parent
+            z: 1000
+            PointHandler {
+                acceptedDevices: PointerDevice.TouchScreen
+                onActiveChanged: touched = true
+            }
+        }
+        BookWarmth {
+            objectName: "warmth"
+            stage: stage
+            jacket: Component {
+                Jacket {}
+            }
+            paper: papers[win.paper].back
+            wanted: (rack.visible || dash.visible) && !desked && lively && library.some(row => row.kind === 0 && binds(row))
         }
         // The side button of a mouse goes back, as in a browser.
         TapHandler {
             acceptedButtons: Qt.BackButton
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus
             onTapped: book ? back() : visit(3)
         }
         Rectangle {
@@ -2487,6 +3757,21 @@ ApplicationWindow {
                     Layout.fillHeight: true
                     Layout.preferredWidth: wide ? 232 : 88
                     color: surface
+                    z: 1
+                    // A panel as wide as this has no heading, so it is held here and by its top.
+                    PanelHandle {
+                        objectName: "sideHandle"
+                        anchors.fill: parent
+                        enabled: compact
+                        mover: placer
+                    }
+                    PanelHandle {
+                        objectName: "topHandle"
+                        width: stage.width
+                        height: 20
+                        enabled: compact
+                        mover: placer
+                    }
                     Rectangle {
                         anchors.right: parent.right
                         width: 1
@@ -2501,7 +3786,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 54
                             Image {
-                                source: "qrc:/mark.png"
+                                source: "qrc:/mark-144.png"
                                 x: wide ? -7 : (parent.width - width) / 2
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: 62
@@ -2533,6 +3818,13 @@ ApplicationWindow {
                             Layout.fillHeight: true
                         }
                         SideItem {
+                            objectName: "busy"
+                            visible: linger.over
+                            enabled: false
+                            glyph: "󰔟"
+                            text: busy
+                        }
+                        SideItem {
                             visible: pending.length > 0
                             glyph: "󰇚"
                             text: qsTr("Transfers")
@@ -2545,12 +3837,16 @@ ApplicationWindow {
                             glyph: "󰐕"
                             text: qsTr("Add")
                             framed: true
-                            onClicked: addMenu.popup(addItem, addItem.width + 6, 0)
+                            onClicked: {
+                                adding = adding || addMaker.createObject(win);
+                                adding.popup(addItem, addItem.width + 6, 0);
+                            }
                         }
                         SideItem {
                             glyph: "󱂪"
-                            text: wide ? qsTr("Compact reader") : qsTr("Compact")
-                            onClicked: present(true)
+                            objectName: "sideCompact"
+                            text: compact ? qsTr("Expand") : wide ? qsTr("Compact reader") : qsTr("Compact")
+                            onClicked: present(!compact)
                         }
                         SideItem {
                             glyph: glyphs[4]
@@ -2564,90 +3860,100 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     spacing: 0
-                    ColumnLayout {
+                    // Only a narrow window has this heading, so a wide one never makes it.
+                    Loader {
                         visible: !book && narrow
+                        active: narrow
                         Layout.fillWidth: true
-                        Layout.leftMargin: narrow ? 14 : 30
-                        Layout.rightMargin: narrow ? 14 : 30
-                        Layout.topMargin: narrow ? 8 : 16
-                        spacing: 7
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            Item {
-                                Layout.preferredWidth: 36
-                                Layout.preferredHeight: 38
-                                Image {
-                                    source: "qrc:/mark.png"
-                                    anchors.centerIn: parent
-                                    width: 66
-                                    height: 66
-                                    sourceSize: Qt.size(144, 144)
-                                }
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: visit(3)
-                                }
-                            }
-                            Caption {
-                                text: home ? "BOOKIRO" : names[route].toUpperCase()
-                                font.family: "monospace"
-                                font.bold: true
-                                font.pixelSize: narrow ? 18 : 22
-                                font.letterSpacing: narrow ? 2 : 4
+                        Layout.leftMargin: 14
+                        Layout.rightMargin: 14
+                        Layout.topMargin: 8
+                        PanelHandle {
+                            objectName: "headHandle"
+                            anchors.fill: parent
+                            anchors.margins: -14
+                            anchors.bottomMargin: 0
+                            z: -1
+                            enabled: compact
+                            mover: placer
+                        }
+                        sourceComponent: ColumnLayout {
+                            spacing: 7
+                            RowLayout {
                                 Layout.fillWidth: true
+                                spacing: 6
+                                Item {
+                                    Layout.preferredWidth: 36
+                                    Layout.preferredHeight: 38
+                                    Image {
+                                        source: "qrc:/mark-144.png"
+                                        anchors.centerIn: parent
+                                        width: 66
+                                        height: 66
+                                        sourceSize: Qt.size(144, 144)
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        anchors.margins: -4
+                                        onClicked: visit(3)
+                                        Accessible.role: Accessible.Button
+                                        Accessible.name: qsTr("Home")
+                                        Accessible.onPressAction: visit(3)
+                                    }
+                                }
+                                Caption {
+                                    text: home ? "BOOKIRO" : names[route].toUpperCase()
+                                    font.family: "monospace"
+                                    font.bold: true
+                                    font.pixelSize: narrow ? 18 : 22
+                                    font.letterSpacing: narrow ? 2 : 4
+                                    Layout.fillWidth: true
+                                }
+                                Glyph {
+                                    visible: !home && !settingsOpen && tab === 2
+                                    text: "󰑐"
+                                    tip: qsTr("Refresh")
+                                    onClicked: refreshFeeds()
+                                }
+                                Glyph {
+                                    visible: !home && !settingsOpen && tab !== 2
+                                    text: grid ? "󰕲" : "󰕰"
+                                    tip: grid ? qsTr("List") : qsTr("Grid")
+                                    onClicked: grid = !grid
+                                }
+                                Glyph {
+                                    text: "󰐕"
+                                    tip: qsTr("Add files")
+                                    onClicked: files.open()
+                                }
+                                Glyph {
+                                    text: compact ? "󰘖" : "󱂪"
+                                    tip: compact ? qsTr("Expand") : qsTr("Compact reader")
+                                    onClicked: present(!compact)
+                                }
+                                Glyph {
+                                    visible: compact
+                                    text: "󰅖"
+                                    tip: qsTr("Close")
+                                    onClicked: hidePanel()
+                                }
                             }
-                            Action {
-                                visible: !home && !settingsOpen && tab === 2
-                                text: "↻"
-                                onClicked: refreshFeeds()
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Refresh")
+                            Label {
+                                visible: home || linger.over
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
+                                text: linger.over ? busy : counts.map((n, i) => names[i] + "  " + n).join("    ·    ")
+                                font.family: "monospace"
+                                font.pixelSize: narrow ? 11 : 13
+                                color: faint
                             }
-                            Action {
-                                visible: !home && !settingsOpen
-                                text: grid ? "☷" : "⊞"
-                                font.pixelSize: 22
-                                onClicked: grid = !grid
-                                ToolTip.visible: hovered
-                                ToolTip.text: grid ? qsTr("List") : qsTr("Grid")
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: 1
+                                color: line
+                                Layout.topMargin: 5
                             }
-                            Action {
-                                text: "+"
-                                font.pixelSize: 24
-                                onClicked: files.open()
-                                ToolTip.visible: hovered
-                                ToolTip.text: qsTr("Add files")
-                            }
-                            Action {
-                                text: compact ? "⤢" : "▣"
-                                font.pixelSize: 19
-                                onClicked: present(!compact)
-                                ToolTip.visible: hovered
-                                ToolTip.text: compact ? qsTr("Expand") : qsTr("Compact reader")
-                            }
-                            Action {
-                                visible: compact
-                                text: "×"
-                                font.pixelSize: 20
-                                onClicked: dismiss()
-                            }
-                        }
-                        Label {
-                            visible: home
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                            textFormat: Text.PlainText
-                            text: counts.map((n, i) => names[i] + "  " + n).join("    ·    ")
-                            font.family: "monospace"
-                            font.pixelSize: narrow ? 11 : 13
-                            color: dim
-                        }
-                        Rectangle {
-                            Layout.fillWidth: true
-                            implicitHeight: 1
-                            color: line
-                            Layout.topMargin: 5
                         }
                     }
                     Flickable {
@@ -2719,7 +4025,7 @@ ApplicationWindow {
                                         Caption {
                                             Layout.fillWidth: true
                                             text: hero.first ? hero.first.author : ""
-                                            color: dim
+                                            color: faint
                                             font.pixelSize: 15
                                         }
                                         RowLayout {
@@ -2731,10 +4037,10 @@ ApplicationWindow {
                                                 visible: share > 0
                                                 Layout.fillWidth: true
                                                 Layout.maximumWidth: 360
-                                                status: hero.first ? progressOf(hero.first) : ""
+                                                share: hero.first ? shareOf(hero.first) : 0
                                             }
                                             Caption {
-                                                text: heroMeter.status
+                                                text: hero.first ? statusOf(hero.first) : ""
                                                 color: lime
                                                 font.family: "monospace"
                                                 font.pixelSize: 13
@@ -2775,7 +4081,7 @@ ApplicationWindow {
                                     id: band
                                     required property int modelData
                                     readonly property int fits: Math.max(2, Math.floor((dashboard.width + 20) / 172))
-                                    readonly property var rows: backend.library.filter(r => r.kind === modelData).slice(0, modelData === 2 ? 6 : fits)
+                                    readonly property var rows: modelData === 2 ? fresh(6) : kinds[modelData].slice(0, fits)
                                     visible: rows.length > 0
                                     Layout.fillWidth: true
                                     Layout.topMargin: 16
@@ -2833,7 +4139,7 @@ ApplicationWindow {
                                 ColumnLayout {
                                     id: group
                                     required property int modelData
-                                    property var rows: historyRows.filter(r => r.kind === modelData).slice(0, 3)
+                                    property var rows: unfinished.filter(r => r.kind === modelData).slice(0, 3)
                                     visible: rows.length > 0
                                     Layout.fillWidth: true
                                     spacing: 2
@@ -2850,14 +4156,15 @@ ApplicationWindow {
                                 }
                             }
                             ColumnLayout {
-                                visible: home && narrow && counts[2] > 0
+                                visible: home && narrow && latest.count > 0
                                 Layout.fillWidth: true
                                 spacing: 2
                                 Kicker {
                                     text: qsTr("Latest episodes")
                                 }
                                 Repeater {
-                                    model: backend.library.filter(r => r.kind === 2 && !activity.includes(r.key)).slice(0, 2)
+                                    id: latest
+                                    model: home && narrow ? fresh(2, activity) : []
                                     Recent {
                                         required property var modelData
                                         row: modelData
@@ -2865,7 +4172,7 @@ ApplicationWindow {
                                 }
                             }
                             ColumnLayout {
-                                visible: home && !backend.library.length
+                                visible: home && !library.length
                                 Layout.fillWidth: true
                                 Layout.topMargin: 12
                                 spacing: 6
@@ -2880,7 +4187,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     wrapMode: Text.Wrap
                                     text: qsTr("Drop books, audio or a Calibre folder here")
-                                    color: dim
+                                    color: faint
                                 }
                                 Primary {
                                     Layout.topMargin: 10
@@ -2955,6 +4262,7 @@ ApplicationWindow {
                         }
                     }
                     ColumnLayout {
+                        id: rack
                         visible: !book && !home && !settingsOpen
                         Layout.fillWidth: true
                         Layout.fillHeight: true
@@ -2988,10 +4296,21 @@ ApplicationWindow {
                             }
                             ComboBox {
                                 id: sorter
-                                model: [qsTr("Imported"), qsTr("Title"), qsTr("Creator")]
+                                objectName: "sorter"
+                                Accessible.name: qsTr("Sort by")
+                                model: [qsTr("Newest"), qsTr("Title"), qsTr("Creator"), qsTr("Last opened")]
+                                currentIndex: order
+                                onActivated: index => order = index
                                 Layout.preferredWidth: narrow ? 148 : 178
                                 implicitHeight: 48
                                 font.pixelSize: 13
+                            }
+                            Glyph {
+                                objectName: "hideDone"
+                                text: hideDone ? "󰗠" : "󰗡"
+                                tip: hideDone ? qsTr("Show finished") : qsTr("Hide finished")
+                                highlighted: hideDone
+                                onClicked: hideDone = !hideDone
                             }
                             Glyph {
                                 visible: !narrow && tab === 2
@@ -3000,24 +4319,26 @@ ApplicationWindow {
                                 onClicked: refreshFeeds()
                             }
                             Glyph {
-                                visible: !narrow
+                                visible: !narrow && tab !== 2
                                 text: grid ? "󰕲" : "󰕰"
                                 tip: (grid ? qsTr("List") : qsTr("Grid")) + "  ·  Ctrl+G"
                                 onClicked: grid = !grid
                             }
                         }
                         ListView {
-                            visible: tab === 2 && shows.length > 1
+                            objectName: "chips"
+                            visible: count > (term ? 0 : 2)
                             Layout.fillWidth: true
                             implicitHeight: 44
                             orientation: ListView.Horizontal
                             spacing: 8
                             clip: true
-                            model: [{ feed: "", title: qsTr("All") }].concat(shows)
+                            model: term ? elsewhere.map(hit => ({ kind: hit.kind, title: names[hit.kind] + "  " + hit.count })) : tab === 2 ? [{ feed: "", title: qsTr("All") }].concat(shows) : []
                             delegate: AbstractButton {
                                 id: chip
                                 required property var modelData
                                 readonly property bool chosen: onlyFeed === modelData.feed
+                                Keys.onReturnPressed: click()
                                 height: 44
                                 width: Math.min(260, chipText.implicitWidth + 32)
                                 hoverEnabled: true
@@ -3035,7 +4356,17 @@ ApplicationWindow {
                                     font.pixelSize: 13
                                     color: chip.chosen ? lime : ink
                                 }
-                                onClicked: onlyFeed = modelData.feed
+                                onClicked: {
+                                    if (modelData.kind === undefined) {
+                                        onlyFeed = modelData.feed;
+                                        return;
+                                    }
+                                    // The last line here, as it takes this button away.
+                                    const next = modelData.kind;
+                                    shelf.forceActiveFocus();
+                                    onlyFeed = "";
+                                    tab = next;
+                                }
                             }
                         }
                         GridView {
@@ -3048,19 +4379,47 @@ ApplicationWindow {
                             Layout.rightMargin: -10
                             clip: true
                             readonly property int across: Math.max(2, Math.floor(width / (narrow ? 150 : 190)))
-                            cellWidth: grid ? width / across : width
-                            cellHeight: grid ? (cellWidth - 20) * (tab === 0 ? 1.46 : 1) + 92 : 76
+                            cellWidth: tiled ? width / across : width
+                            cellHeight: tiled ? (cellWidth - 20) * (tab === 0 ? 1.46 : 1) + 92 : 76
                             model: []
                             // A changed library must not send the reader back to the top.
                             property string shown: ""
+                            // Where each shelf was left.
+                            property var spots: ({})
+                            function keep() {
+                                if (shown && !term)
+                                    spots[shown] = { top: contentY - originY, index: currentIndex };
+                            }
+                            function settle() {
+                                const place = spots[shown];
+                                if (!place)
+                                    return;
+                                currentIndex = Math.min(place.index, items.length - 1);
+                                forceLayout();
+                                contentY = originY + Math.max(0, Math.min(place.top, contentHeight - height));
+                            }
+                            // By a click, which must not move the shelf under it.
+                            function choose(index) {
+                                const top = contentY;
+                                currentIndex = index;
+                                forceLayout();
+                                contentY = top;
+                            }
                             function fill() {
-                                const what = [tab, onlyFeed, sorter.currentIndex, search.text].join("\n");
+                                const what = [tab, onlyFeed, order, hideDone, term].join("\n");
                                 const same = what === shown && model.length > 0;
                                 const top = contentY - originY, index = currentIndex, key = model[index]?.key;
                                 shown = what;
                                 model = items;
-                                if (!same)
+                                if (!same) {
+                                    // A new shelf starts at the top by itself.
+                                    if (!spots[what])
+                                        return;
+                                    settle();
+                                    // Again when the cells have the size of this shelf.
+                                    Qt.callLater(settle);
                                     return;
+                                }
                                 const found = items.findIndex(row => row.key === key);
                                 currentIndex = found >= 0 ? found : Math.min(index, items.length - 1);
                                 forceLayout();
@@ -3075,19 +4434,24 @@ ApplicationWindow {
                             }
                             keyNavigationEnabled: true
                             boundsBehavior: Flickable.StopAtBounds
+                            activeFocusOnTab: true
                             Keys.onReturnPressed: openItem(items[currentIndex])
+                            Keys.onEnterPressed: openItem(items[currentIndex])
+                            Keys.onDeletePressed: if (items[currentIndex] && tab !== 2)
+                                leaveOut(items[currentIndex])
                             Keys.onMenuPressed: if (currentItem)
-                                itemMenu.ask(items[currentIndex], currentItem, currentItem.width / 2, 40)
+                                ask(items[currentIndex], currentItem, currentItem.width / 2, 40)
                             ScrollBar.vertical: ScrollBar {}
                             delegate: Item {
                                 id: cell
                                 required property var modelData
+                                required property int index
                                 readonly property bool current: GridView.isCurrentItem && shelf.activeFocus && !touched
                                 width: shelf.cellWidth
                                 height: shelf.cellHeight
                                 Loader {
-                                    anchors { fill: parent; leftMargin: grid ? 10 : 0; rightMargin: 10; topMargin: grid ? 8 : 2; bottomMargin: 2 }
-                                    sourceComponent: grid ? asCard : asLine
+                                    anchors { fill: parent; leftMargin: tiled ? 10 : 0; rightMargin: 10; topMargin: tiled ? 8 : 2; bottomMargin: 2 }
+                                    sourceComponent: tiled ? asCard : asLine
                                 }
                                 Component {
                                     id: asCard
@@ -3095,6 +4459,8 @@ ApplicationWindow {
                                         row: cell.modelData
                                         current: cell.current
                                         focusPolicy: Qt.NoFocus
+                                        // The keys go on from what was opened.
+                                        onClicked: shelf.choose(cell.index)
                                     }
                                 }
                                 Component {
@@ -3103,23 +4469,50 @@ ApplicationWindow {
                                         row: cell.modelData
                                         current: cell.current
                                         focusPolicy: Qt.NoFocus
+                                        onClicked: shelf.choose(cell.index)
                                     }
                                 }
                             }
-                            Column {
-                                visible: !items.length
+                            Loader {
+                                active: !items.length
                                 anchors.centerIn: parent
-                                spacing: 14
-                                Caption {
-                                    anchors.horizontalCenter: parent.horizontalCenter
-                                    font.pixelSize: narrow ? 19 : 26
-                                    font.family: "serif"
-                                    text: search.text ? qsTr("No matches") : tab === 2 ? qsTr("Subscribe to a podcast") : qsTr("Bring your library to Bookiro")
-                                }
-                                Caption {
-                                    anchors.horizontalCenter: parent.horizontalCenter
-                                    opacity: 0.7
-                                    text: tab === 2 ? qsTr("Add an RSS or Atom feed above") : qsTr("Drop books, audio or a Calibre folder here")
+                                sourceComponent: Column {
+                                    objectName: "emptyShelf"
+                                    width: Math.min(shelf.width - 20, 460)
+                                    spacing: 14
+                                    readonly property bool allDone: !term && kinds[tab].length > 0
+                                    Label {
+                                        width: parent.width
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: narrow ? 19 : 26
+                                        font.family: "serif"
+                                        text: term ? qsTr("No matches") : parent.allDone ? qsTr("You have finished everything here") : tab === 2 ? qsTr("Subscribe to a podcast") : tab === 1 ? qsTr("No audiobooks yet") : qsTr("No books yet")
+                                    }
+                                    Label {
+                                        visible: !!text
+                                        width: parent.width
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.Wrap
+                                        color: faint
+                                        text: term || parent.allDone ? "" : tab === 2 ? qsTr("Search by name, or paste the address of a feed") : qsTr("Drop books, audio or a Calibre folder here")
+                                    }
+                                    Primary {
+                                        objectName: "emptyAction"
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        text: term ? qsTr("Clear the search") : parent.allDone ? qsTr("Show finished") : tab === 2 ? qsTr("Follow a podcast") : qsTr("Add files")
+                                        onClicked: {
+                                            if (term)
+                                                search.clear();
+                                            else if (parent.allDone)
+                                                hideDone = false;
+                                            else if (tab === 2) {
+                                                method.currentIndex = 1;
+                                                link.open();
+                                            } else
+                                                files.open();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3130,6 +4523,7 @@ ApplicationWindow {
                         visible: !!book
                         spacing: 0
                         RowLayout {
+                            id: bookHead
                             visible: !readingOnly
                             Layout.fillWidth: true
                             Layout.margins: 4
@@ -3138,6 +4532,17 @@ ApplicationWindow {
                                 text: mirrored ? "󰁔" : "󰁍"
                                 tip: qsTr("Library") + "  ·  Esc"
                                 onClicked: back()
+                                // Behind the whole row. The first in it, as a layout would place it anew.
+                                PanelHandle {
+                                    objectName: "bookHandle"
+                                    x: -parent.x - 4
+                                    y: -parent.y - 4
+                                    z: -1
+                                    width: bookHead.width + 8
+                                    height: bookHead.height + 8
+                                    enabled: compact
+                                    mover: placer
+                                }
                             }
                             Glyph {
                                 text: "󰉹"
@@ -3160,7 +4565,7 @@ ApplicationWindow {
                                     visible: !!text
                                     text: places[chapter] ? places[chapter].title : ""
                                     font.pixelSize: 12
-                                    color: dim
+                                    color: faint
                                 }
                             }
                             Glyph {
@@ -3170,7 +4575,7 @@ ApplicationWindow {
                                 onClicked: finder.open()
                             }
                             Glyph {
-                                text: body.selectedText.length ? "󰙒" : "󰃃"
+                                text: selecting ? "󰙒" : "󰃃"
                                 tip: qsTr("Bookmark or highlight") + "  ·  Ctrl+D"
                                 onClicked: markPage()
                             }
@@ -3210,13 +4615,13 @@ ApplicationWindow {
                                             text: doc.image ? qsTr("Zoom") : qsTr("Text size")
                                         }
                                         RowLayout {
-                                            Action { implicitWidth: 64; implicitHeight: 44; text: "A−"; tip: "Ctrl+−"; onClicked: changeType(-2) }
+                                            Action { implicitWidth: 64; implicitHeight: 44; text: "A−"; tip: "Ctrl+−"; Accessible.name: (doc.image ? qsTr("Zoom") : qsTr("Text size")) + " −"; onClicked: changeType(-2) }
                                             Caption {
                                                 Layout.fillWidth: true
                                                 horizontalAlignment: Text.AlignHCenter
-                                                text: doc.image ? Math.round(zoom * 100) + "%" : size
+                                                text: doc.image ? Math.round(zoom * 100) + "%" : typeSize
                                             }
-                                            Action { implicitWidth: 64; implicitHeight: 44; text: "A+"; tip: "Ctrl++"; onClicked: changeType(2) }
+                                            Action { implicitWidth: 64; implicitHeight: 44; text: "A+"; tip: "Ctrl++"; Accessible.name: (doc.image ? qsTr("Zoom") : qsTr("Text size")) + " +"; onClicked: changeType(2) }
                                         }
                                         Choice {
                                             visible: !doc.image
@@ -3241,6 +4646,18 @@ ApplicationWindow {
                                                 preserveLine();
                                                 leading = [1.2, 1.45, 1.7][index];
                                             }
+                                        }
+                                        Kicker {
+                                            visible: !doc.image
+                                            text: qsTr("Reading view")
+                                        }
+                                        Choice {
+                                            objectName: "bookMode"
+                                            visible: !doc.image
+                                            Layout.fillWidth: true
+                                            options: [qsTr("Book"), qsTr("Scroll")]
+                                            chosen: bookMode === 1 ? 0 : 1
+                                            onPicked: index => readAs(index === 0 ? 1 : 0)
                                         }
                                         Kicker {
                                             text: qsTr("Page color")
@@ -3291,32 +4708,53 @@ ApplicationWindow {
                         }
                         Item {
                             id: desk
+                            // Above the bars while the cover is on its way.
+                            z: reader && reader.body.busy ? 1 : 0
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             Rectangle {
                                 id: paperArea
-                                TapHandler {
+                                // The edges turn, the middle shows or hides the bars. It lies on
+                                // what takes the press, as nothing beneath that is told of a tap.
+                                component PaperTap: TapHandler {
+                                    property bool moved: false
+                                    property bool chosen: false
+                                    property bool middle: false
+                                    enabled: !paged
                                     gesturePolicy: TapHandler.DragThreshold
-                                    onTapped: (point, button) => {
-                                        if (!doc.count || body.selectedText.length || view.moving || point.position.x > paperArea.width - 14)
+                                    // A double click chooses a word, so the bars wait to see.
+                                    exclusiveSignals: TapHandler.SingleTap | TapHandler.DoubleTap
+                                    // A press that stops the page or lets go of words does no more.
+                                    onPressedChanged: if (pressed) {
+                                        moved = view.moving;
+                                        chosen = body.selectedText.length > 0;
+                                    }
+                                    onTapped: point => {
+                                        const x = paperArea.mapFromItem(null, point.scenePosition).x;
+                                        middle = false;
+                                        if (chosen)
+                                            body.deselect();
+                                        else if (moved || !doc.count || x > paperArea.width - 14)
                                             return;
-                                        if (point.position.x < paperArea.width * 0.2)
+                                        else if (x < paperArea.width * 0.2)
                                             scroll(-1);
-                                        else if (point.position.x > paperArea.width * 0.8)
+                                        else if (x > paperArea.width * 0.8)
                                             scroll(1);
                                         else
-                                            chrome();
+                                            middle = true;
                                     }
+                                    onSingleTapped: if (middle && !body.selectedText.length)
+                                        chrome()
                                 }
                                 anchors { top: parent.top; bottom: parent.bottom; right: parent.right; left: side.visible && docked ? side.right : parent.left }
-                                color: papers[paper].back
+                                color: paged || !doc.count && binds(book) ? win.color : papers[paper].back
                                 // Use the actual laid-out baseline at either edge. Only hide
                                 // incomplete text lines, never mask a large illustration.
                                 function clippedLine(y, atBottom) {
                                     if (!doc.chunks || !body.length || !body.contentHeight || view.moving)
                                         return 0;
                                     const line = body.positionToRectangle(body.positionAt(1, Math.max(0, y)));
-                                    if (line.height > size * 2.4 || line.y >= y - 0.5 || line.y + line.height <= y + 0.5)
+                                    if (line.height > typeSize * 2.4 || line.y >= y - 0.5 || line.y + line.height <= y + 0.5)
                                         return 0;
                                     return Math.ceil(atBottom ? y - line.y : line.y + line.height - y) + 1;
                                 }
@@ -3324,8 +4762,17 @@ ApplicationWindow {
                                     id: view
                                     objectName: "viewport"
                                     onContentYChanged: hold()
+                                    property real began: 0
+                                    onMovingChanged: {
+                                        if (view.moving)
+                                            began = contentY;
+                                        else if (contentY > began + height / 2)
+                                            over = false;
+                                    }
                                     // The text has already moved, so go by what was held.
                                     onWidthChanged: {
+                                        if (paged)
+                                            return;
                                         if (doc.chunks && !restore.running) {
                                             stampReading();
                                             anchorChar = held;
@@ -3336,6 +4783,7 @@ ApplicationWindow {
                                         if (doc.count)
                                             restore.restart();
                                     }
+                                    visible: !paged
                                     anchors.fill: parent
                                     anchors.topMargin: doc.chunks ? (narrow ? 12 : 20) : 0
                                     anchors.bottomMargin: anchors.topMargin
@@ -3343,7 +4791,52 @@ ApplicationWindow {
                                     contentWidth: doc.image ? width * zoom : width
                                     contentHeight: doc.image ? height * zoom : Math.max(height, body.contentHeight + 2 * body.y)
                                     boundsBehavior: Flickable.StopAtBounds
-                                    ScrollBar.vertical: ScrollBar {}
+                                    ScrollBar.vertical: ScrollBar {
+                                        objectName: "bookBar"
+                                        // The outermost part of the panel resizes it, and
+                                        // just inside of the bar a tap turns the page.
+                                        rightPadding: compact ? 8 : 1
+                                        implicitWidth: compact ? 18 : implicitContentWidth + leftPadding + rightPadding
+                                    }
+                                    PaperTap {}
+                                    // Past the end the wheel turns, but only one that was at rest
+                                    // there. A picture that fits turns with every notch.
+                                    WheelHandler {
+                                        id: roll
+                                        property real rolled: 0
+                                        property int edge: 0
+                                        property bool spent: false
+                                        enabled: !paged
+                                        target: null
+                                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                        blocking: spent
+                                        onWheel: wheel => {
+                                            const delta = wheel.angleDelta.y;
+                                            const direction = delta < 0 ? 1 : -1;
+                                            const smooth = wheel.pixelDelta.y !== 0 || Math.abs(delta) % 120 !== 0;
+                                            const end = Math.max(0, view.contentHeight - view.height);
+                                            if (!quiet.running) {
+                                                rolled = 0;
+                                                spent = false;
+                                                edge = (direction > 0 ? view.contentY >= end - 1 : view.contentY <= 1) ? direction : 0;
+                                            }
+                                            quiet.interval = smooth ? 160 : 90;
+                                            quiet.restart();
+                                            if (!doc.count || edge !== direction && end > 0 || spent && (smooth || end > 0))
+                                                return;
+                                            rolled += delta;
+                                            if (Math.abs(rolled) < (smooth ? 60 : 120))
+                                                return;
+                                            rolled = 0;
+                                            spent = true;
+                                            // The view has the same wheel to go through first.
+                                            Qt.callLater(scroll, direction);
+                                        }
+                                    }
+                                    Timer {
+                                        id: quiet
+                                        onTriggered: roll.spent = false
+                                    }
                                     TextEdit {
                                         id: body
                                         activeFocusOnPress: false
@@ -3352,19 +4845,21 @@ ApplicationWindow {
                                         persistentSelection: true
                                         textFormat: TextEdit.RichText
                                         objectName: "readerText"
-                                        width: Math.max(40, Math.min(view.width - (narrow ? 36 : 96), size * 33))
+                                        width: Math.max(40, Math.min(view.width - (narrow ? 36 : 96), typeSize * 33))
                                         x: (view.width - width) / 2
                                         y: 0
                                         wrapMode: Text.Wrap
                                         font.family: ["serif", "sans-serif", "monospace"][typeface]
-                                        font.pixelSize: size
+                                        font.pixelSize: typeSize
                                         color: papers[paper].ink
-                                        text: doc.chunks ? markup(doc.chunks[page] || "") : ""
+                                        text: doc.chunks && !paged ? markup(doc.chunks[page] || "") : ""
+                                        PaperTap {}
                                     }
                                     Image {
                                         width: view.width * zoom
                                         height: view.height * zoom
                                         source: doc.image || ""
+                                        retainWhileLoading: true
                                         fillMode: Image.PreserveAspectFit
                                         asynchronous: true
                                     }
@@ -3385,9 +4880,71 @@ ApplicationWindow {
                                     height: paperArea.clippedLine(view.contentY + view.height, true)
                                     color: paperArea.color
                                 }
+                                // Made when a book is opened, while its text is fetched.
+                                Loader {
+                                    id: leaves
+                                    anchors.fill: parent
+                                    active: desked && bookMode === 1
+                                    // Reading never waits for the cover. The key still does what it does.
+                                    Keys.onShortcutOverride: event => {
+                                        if (reader)
+                                            reader.body.finish();
+                                        event.accepted = false;
+                                    }
+                                    visible: !!book && !doc.image
+                                    sourceComponent: BookView {
+                                        objectName: "book"
+                                        LayoutMirroring.enabled: false
+                                        LayoutMirroring.childrenInherit: true
+                                        doc: paged ? win.doc : ({})
+                                        marks: win.marks
+                                        family: ["serif", "sans-serif", "monospace"][typeface]
+                                        size: win.typeSize
+                                        leading: win.leading
+                                        paper: papers[win.paper].back
+                                        ink: papers[win.paper].ink
+                                        accent: lime
+                                        slim: narrow
+                                        moving: win.lively
+                                        body.row: book
+                                        body.cover: book ? coverOf(book) : ""
+                                        body.cloth: clothOf(book)
+                                        body.jacket: Component {
+                                            Jacket {}
+                                        }
+                                        body.stage: stage
+                                        body.shelf: home || settingsOpen ? dash : rack
+                                        body.ground: win.color
+                                        onUnmark: index => dropMark(index)
+                                        onTurned: direction => {
+                                            if (direction > 0)
+                                                over = false;
+                                        }
+                                        onMoved: {
+                                            const onward = part !== page;
+                                            page = part;
+                                            if (onward)
+                                                remember();
+                                        }
+                                        onTapped: chrome()
+                                    }
+                                }
                                 BusyIndicator {
-                                    running: !!book && !doc.count
+                                    // Most texts are here before it would help, and none is
+                                    // covered by it.
+                                    readonly property bool wanted: !!book && !doc.count
+                                    onWantedChanged: {
+                                        running = false;
+                                        wanted ? patience.restart() : patience.stop();
+                                    }
+                                    running: false
+                                    visible: running
                                     anchors.centerIn: parent
+                                    Timer {
+                                        id: patience
+                                        interval: 300
+                                        onTriggered: parent.running = true
+                                    }
                                 }
                             }
                             // Beside the text on a large window, above it on a small one.
@@ -3428,6 +4985,7 @@ ApplicationWindow {
                                         Layout.fillHeight: true
                                         clip: true
                                         model: places
+                                        activeFocusOnTab: true
                                         boundsBehavior: Flickable.StopAtBounds
                                         ScrollBar.vertical: ScrollBar {}
                                         onVisibleChanged: if (visible && chapter >= 0)
@@ -3439,8 +4997,11 @@ ApplicationWindow {
                                             width: ListView.view.width
                                             height: 44
                                             leftPadding: 12 + modelData.level * 16
+                                            highlighted: ListView.isCurrentItem && ListView.view.activeFocus
                                             background: Rectangle {
                                                 radius: 6
+                                                border.width: placeRow.highlighted ? 2 : 0
+                                                border.color: lime
                                                 color: placeRow.index === chapter ? Qt.alpha(lime, 0.13) : placeRow.hovered ? Qt.alpha(ink, 0.07) : "transparent"
                                             }
                                             contentItem: Caption {
@@ -3458,7 +5019,7 @@ ApplicationWindow {
                                             visible: !places.length
                                             wrapMode: Text.Wrap
                                             horizontalAlignment: Text.AlignHCenter
-                                            color: dim
+                                            color: faint
                                             text: qsTr("This book has no table of contents")
                                         }
                                     }
@@ -3468,6 +5029,9 @@ ApplicationWindow {
                                         Layout.fillHeight: true
                                         clip: true
                                         model: marks
+                                        activeFocusOnTab: true
+                                        Keys.onDeletePressed: if (currentIndex >= 0)
+                                            dropMark(currentIndex)
                                         boundsBehavior: Flickable.StopAtBounds
                                         ScrollBar.vertical: ScrollBar {}
                                         delegate: ItemDelegate {
@@ -3476,6 +5040,7 @@ ApplicationWindow {
                                             required property var modelData
                                             width: ListView.view.width
                                             enabled: modelData.page >= 0
+                                            highlighted: ListView.isCurrentItem && ListView.view.activeFocus
                                             rightPadding: 48
                                             contentItem: Column {
                                                 spacing: 3
@@ -3508,7 +5073,7 @@ ApplicationWindow {
                                             visible: !marks.length
                                             wrapMode: Text.Wrap
                                             horizontalAlignment: Text.AlignHCenter
-                                            color: dim
+                                            color: faint
                                             text: qsTr("Select text and press Ctrl+D")
                                         }
                                     }
@@ -3538,7 +5103,7 @@ ApplicationWindow {
                                 Accessible.name: qsTr("Position in the book")
                                 Binding on value {
                                     when: !where.pressed
-                                    value: page + (doc.image ? 0 : view.contentY / Math.max(1, view.contentHeight))
+                                    value: page + (doc.image ? 0 : paged && reader ? reader.letter / Math.max(1, (doc.chunks?.[page] || "").length) : view.contentY / Math.max(1, view.contentHeight))
                                 }
                                 // Load the place when the handle is let go, not on the way.
                                 onPressedChanged: {
@@ -3556,8 +5121,18 @@ ApplicationWindow {
                                 horizontalAlignment: Text.AlignRight
                                 font.family: "monospace"
                                 font.pixelSize: 13
-                                color: dim
-                                text: doc.image ? Math.round(where.value + 1) + " / " + doc.count : Math.round(100 * (where.pressed ? where.value / where.to : (page + Math.min(1, (view.contentY + view.height) / Math.max(1, view.contentHeight))) / Math.max(1, doc.count))) + "%"
+                                color: faint
+                                objectName: "whereText"
+                                text: {
+                                    if (!doc.count)
+                                        return "";
+                                    if (paged && reader && reader.total > 0) {
+                                        const at = where.pressed ? Math.max(1, Math.round(where.value / where.to * reader.total)) : reader.number;
+                                        const of = reader.counted ? [at, reader.total] : ["≈ " + at, reader.total];
+                                        return narrow ? of[0] + " / " + of[1] : qsTr("Page %1 of %2").arg(of[0]).arg(of[1]);
+                                    }
+                                    return doc.image ? Math.round(where.value + 1) + " / " + doc.count : Math.round(100 * (where.pressed ? where.value / where.to : (page + Math.min(1, (view.contentY + view.height) / Math.max(1, view.contentHeight))) / Math.max(1, doc.count))) + "%";
+                                }
                             }
                             Glyph {
                                 text: mirrored ? "󰅁" : "󰅂"
@@ -3602,163 +5177,168 @@ ApplicationWindow {
                 }
                 // What plays on the left, the controls in the middle where the
                 // eye is, and the rest on the right.
-                RowLayout {
-                    visible: !narrow
+                // Made when it is first needed.
+                Loader {
                     anchors.fill: parent
                     anchors.leftMargin: 16
                     anchors.rightMargin: 12
-                    spacing: 16
-                    AbstractButton {
-                        Layout.preferredWidth: 1
-                        Layout.fillWidth: true
-                        implicitHeight: 68
-                        Accessible.name: qsTr("Now playing")
-                        onClicked: nowPlaying.open()
-                        contentItem: RowLayout {
-                            spacing: 14
-                            Jacket {
-                                implicitWidth: 60
-                                implicitHeight: 60
-                                row: track
+                    active: !!track && !narrow
+                    sourceComponent: RowLayout {
+                        spacing: 16
+                        AbstractButton {
+                            Layout.preferredWidth: 1
+                            Layout.fillWidth: true
+                            implicitHeight: 68
+                            Accessible.name: qsTr("Now playing")
+                            onClicked: nowPlaying.open()
+                            contentItem: RowLayout {
+                                spacing: 14
+                                Jacket {
+                                    implicitWidth: 60
+                                    implicitHeight: 60
+                                    row: track
+                                }
+                                ColumnLayout {
+                                    spacing: 3
+                                    Caption {
+                                        Layout.fillWidth: true
+                                        text: track ? track.title : ""
+                                        font.bold: true
+                                        font.pixelSize: 14
+                                    }
+                                    Caption {
+                                        Layout.fillWidth: true
+                                        text: stuck ? qsTr("Waiting for the connection") : track ? track.author : ""
+                                        font.pixelSize: 13
+                                        color: faint
+                                    }
+                                }
+                                LiveMark {
+                                    app: win
+                                    visible: !nowPlaying.visible
+                                }
                             }
-                            ColumnLayout {
-                                spacing: 3
-                                Caption {
+                        }
+                        ColumnLayout {
+                            Layout.preferredWidth: 2
+                            Layout.fillWidth: true
+                            spacing: 0
+                            RowLayout {
+                                Layout.alignment: Qt.AlignHCenter
+                                spacing: 6
+                                Glyph { text: "󰒮"; tip: qsTr("Previous chapter"); onClicked: chapterStep(false) }
+                                Action { implicitHeight: 44; text: "−" + jump; tip: qsTr("Back %1 seconds").arg(jump); onClicked: seekTo(mediaPosition - jump * 1000) }
+                                AbstractButton {
+                                    id: playButton
+                                    implicitWidth: 44
+                                    implicitHeight: 44
+                                    hoverEnabled: true
+                                    Accessible.name: qsTr("Play or pause")
+                                    background: Rectangle {
+                                        radius: 22
+                                        color: playButton.hovered ? Qt.lighter(lime, 1.12) : lime
+                                        border.width: playButton.visualFocus ? 3 : 0
+                                        border.color: ink
+                                    }
+                                    contentItem: Text {
+                                        text: going ? "󰏤" : "󰐊"
+                                        font.family: icons
+                                        font.pixelSize: 24
+                                        color: limeInk
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    onClicked: playPause()
+                                }
+                                Action { implicitHeight: 44; text: "+" + jump; tip: qsTr("Forward %1 seconds").arg(jump); onClicked: seekTo(mediaPosition + jump * 1000) }
+                                Glyph { text: "󰒭"; tip: qsTr("Next chapter"); onClicked: chapterStep(true) }
+                            }
+                            RowLayout {
+                                spacing: 8
+                                Clock { ms: mediaPosition; font.family: "monospace"; font.pixelSize: 12; color: faint }
+                                SeekBar {
+                                    objectName: "barSeek"
+                                    app: win
                                     Layout.fillWidth: true
-                                    text: track ? track.title : ""
-                                    font.bold: true
-                                    font.pixelSize: 14
+                                    bar: 2
                                 }
-                                Caption {
-                                    Layout.fillWidth: true
-                                    text: track ? track.author : ""
-                                    font.pixelSize: 13
-                                    color: dim
-                                }
+                                Clock { ms: mediaDuration; font.family: "monospace"; font.pixelSize: 12; color: faint }
                             }
-                        }
-                    }
-                    ColumnLayout {
-                        Layout.preferredWidth: 2
-                        Layout.fillWidth: true
-                        spacing: 0
-                        RowLayout {
-                            Layout.alignment: Qt.AlignHCenter
-                            spacing: 6
-                            Glyph { text: "󰒮"; tip: qsTr("Previous chapter"); onClicked: chapterStep(false) }
-                            Action { implicitHeight: 44; text: "−" + jump; tip: qsTr("Back %1 seconds").arg(jump); onClicked: seekTo(player.position - jump * 1000) }
-                            AbstractButton {
-                                id: playButton
-                                implicitWidth: 44
-                                implicitHeight: 44
-                                hoverEnabled: true
-                                Accessible.name: qsTr("Play or pause")
-                                background: Rectangle {
-                                    radius: 22
-                                    color: playButton.hovered ? Qt.lighter(lime, 1.12) : lime
-                                    border.width: playButton.visualFocus ? 3 : 0
-                                    border.color: ink
-                                }
-                                contentItem: Text {
-                                    text: player.playing ? "󰏤" : "󰐊"
-                                    font.family: icons
-                                    font.pixelSize: 24
-                                    color: limeInk
-                                    horizontalAlignment: Text.AlignHCenter
-                                    verticalAlignment: Text.AlignVCenter
-                                }
-                                onClicked: toggle()
-                            }
-                            Action { implicitHeight: 44; text: "+" + jump; tip: qsTr("Forward %1 seconds").arg(jump); onClicked: seekTo(player.position + jump * 1000) }
-                            Glyph { text: "󰒭"; tip: qsTr("Next chapter"); onClicked: chapterStep(true) }
                         }
                         RowLayout {
-                            spacing: 8
-                            Caption { text: clock(player.position); font.family: "monospace"; font.pixelSize: 12; color: dim }
-                            Slider {
-                                Layout.fillWidth: true
-                                implicitHeight: 32
-                                from: 0
-                                to: Math.max(1, player.duration)
-                                value: player.position
-                                Accessible.name: qsTr("Position")
-                                onMoved: seekTo(value)
-                            }
-                            Caption { text: clock(player.duration); font.family: "monospace"; font.pixelSize: 12; color: dim }
+                            Layout.preferredWidth: 1
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Item { Layout.fillWidth: true }
+                            RateButton {}
+                            SleepButton {}
+                            Glyph { text: "󰘖"; tip: qsTr("Now playing") + "  ·  Ctrl+P"; onClicked: nowPlaying.open() }
+                            Glyph { text: "󰅖"; tip: qsTr("Close player"); onClicked: closePlayer() }
                         }
-                    }
-                    RowLayout {
-                        Layout.preferredWidth: 1
-                        Layout.fillWidth: true
-                        spacing: 2
-                        Item { Layout.fillWidth: true }
-                        RateButton {}
-                        SleepButton {}
-                        Glyph { text: "󰘖"; tip: qsTr("Now playing") + "  ·  Ctrl+P"; onClicked: nowPlaying.open() }
-                        Glyph { text: "󰅖"; tip: qsTr("Close player"); onClicked: closePlayer() }
                     }
                 }
-                ColumnLayout {
-                    visible: narrow
+                Loader {
                     anchors.fill: parent
-                    anchors.leftMargin: narrow ? 6 : 16
-                    anchors.rightMargin: narrow ? 6 : 16
-                    spacing: 0
-                    RowLayout {
-                        Action {
-                            text: "⤢"
-                            onClicked: nowPlaying.open()
-                            ToolTip.visible: hovered
-                            ToolTip.text: qsTr("Now playing")
+                    anchors.leftMargin: 6
+                    anchors.rightMargin: 6
+                    active: !!track && narrow
+                    sourceComponent: ColumnLayout {
+                        spacing: 0
+                        RowLayout {
+                            AbstractButton {
+                                Layout.fillWidth: true
+                                implicitHeight: 44
+                                Accessible.name: qsTr("Now playing")
+                                onClicked: nowPlaying.open()
+                                contentItem: RowLayout {
+                                    spacing: 10
+                                    LiveMark {
+                                        app: win
+                                        visible: !nowPlaying.visible
+                                    }
+                                    Caption {
+                                        Layout.fillWidth: true
+                                        text: stuck ? qsTr("Waiting for the connection") : track ? track.title : ""
+                                        font.bold: true
+                                    }
+                                }
+                            }
+                            Action {
+                                visible: !narrow || stage.width > 434
+                                text: "−" + jump
+                                tip: qsTr("Back %1 seconds").arg(jump)
+                                onClicked: seekTo(mediaPosition - jump * 1000)
+                            }
+                            Action {
+                                font.family: icons
+                                font.pixelSize: 20
+                                text: going ? "󰏤" : "󰐊"
+                                tip: qsTr("Play or pause")
+                                onClicked: playPause()
+                            }
+                            Action {
+                                visible: !narrow || stage.width > 434
+                                text: "+" + jump
+                                tip: qsTr("Forward %1 seconds").arg(jump)
+                                onClicked: seekTo(mediaPosition + jump * 1000)
+                            }
+                            RateButton {}
+                            SleepButton {}
+                            Action {
+                                font.family: icons
+                                text: "󰅖"
+                                tip: qsTr("Close player")
+                                onClicked: closePlayer()
+                            }
                         }
-                        Caption {
-                            Layout.fillWidth: true
-                            visible: !narrow
-                            text: track ? track.title : ""
-                            font.bold: true
-                        }
-                        Action {
-                            visible: !narrow || stage.width > 434
-                            text: "−" + jump
-                            onClicked: player.position = Math.max(0, player.position - jump * 1000)
-                        }
-                        Action {
-                            text: player.playing ? "Ⅱ" : "▶"
-                            onClicked: toggle()
-                        }
-                        Action {
-                            visible: !narrow || stage.width > 434
-                            text: "+" + jump
-                            onClicked: player.position = Math.min(player.duration, player.position + jump * 1000)
-                        }
-                        RateButton {}
-                        SleepButton {}
-                        Action {
-                            text: "×"
-                            tip: qsTr("Close player")
-                            onClicked: closePlayer()
-                        }
-                    }
-                    RowLayout {
-                        ComboBox {
-                            visible: chapters.length > 0
-                            model: chapters
-                            textRole: "name"
-                            Layout.preferredWidth: 150
-                            onActivated: i => player.position = chapters[i].ms
-                        }
-                        Caption {
-                            text: clock(player.position)
-                        }
-                        Slider {
-                            Layout.fillWidth: true
-                            from: 0
-                            to: Math.max(1, player.duration)
-                            value: player.position
-                            onMoved: player.position = value
-                        }
-                        Caption {
-                            text: clock(player.duration)
+                        RowLayout {
+                            Clock { ms: mediaPosition }
+                            SeekBar {
+                                app: win
+                                Layout.fillWidth: true
+                                bar: 2
+                            }
+                            Clock { ms: mediaDuration }
                         }
                     }
                 }
@@ -3777,7 +5357,7 @@ ApplicationWindow {
                 Row {
                     anchors.fill: parent
                     Repeater {
-                        model: [0, 1, 3, 2, 4]
+                        model: narrow ? [0, 1, 3, 2, 4] : []
                         AbstractButton {
                             id: nav
                             required property int modelData
@@ -3785,6 +5365,7 @@ ApplicationWindow {
                             width: parent.width / 5
                             height: parent.height
                             onClicked: visit(modelData)
+                            Accessible.name: names[modelData]
                             background: Rectangle {
                                 color: nav.hovered || nav.visualFocus ? surface : "transparent"
                                 Rectangle {
@@ -3807,12 +5388,12 @@ ApplicationWindow {
                                         text: glyphs[nav.modelData]
                                         font.family: "JetBrainsMono Nerd Font"
                                         font.pixelSize: 20
-                                        color: nav.chosen ? lime : dim
+                                        color: nav.chosen ? lime : faint
                                     }
                                     Image {
                                         visible: nav.modelData === 3
                                         anchors.centerIn: parent
-                                        source: "qrc:/mark.png"
+                                        source: "qrc:/mark-144.png"
                                         width: 52
                                         height: 52
                                         sourceSize: Qt.size(96, 96)
@@ -3823,7 +5404,7 @@ ApplicationWindow {
                                     text: names[nav.modelData]
                                     font.pixelSize: narrow ? 11 : 13
                                     font.bold: nav.chosen
-                                    color: nav.chosen ? lime : dim
+                                    color: nav.chosen ? lime : faint
                                 }
                             }
                         }
@@ -3834,24 +5415,38 @@ ApplicationWindow {
         // A passing note never moves what is being read.
         Rectangle {
             visible: !!message
-            anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: track ? 128 : 84 }
+            anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: !track ? 84 : narrow ? 188 : 128 }
             width: Math.min(stage.width - 32, note.implicitWidth + 36)
             height: note.height + 24
             radius: Math.min(8, theme.radius + 4)
             color: win.color
             border.color: lime
-            Label {
-                id: note
-                anchors.centerIn: parent
-                width: Math.min(implicitWidth, stage.width - 68)
-                text: message
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                maximumLineCount: 3
-                elide: Text.ElideRight
-            }
             TapHandler {
                 onTapped: message = ""
+            }
+            RowLayout {
+                id: note
+                anchors.centerIn: parent
+                spacing: 14
+                Label {
+                    Layout.maximumWidth: stage.width - 68 - (regretButton.visible ? regretButton.implicitWidth + 14 : 0)
+                    text: message
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 3
+                    elide: Text.ElideRight
+                }
+                Action {
+                    id: regretButton
+                    objectName: "undo"
+                    visible: offerUndo || offerMore
+                    Layout.topMargin: -8
+                    Layout.bottomMargin: -8
+                    text: !offerMore ? qsTr("Undo") : sleepPick < 0 ? qsTr("One more chapter") : qsTr("15 more minutes")
+                    font.bold: true
+                    Material.foreground: lime
+                    onClicked: offerMore ? stayUp() : takeBack()
+                }
             }
         }
     }

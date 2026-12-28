@@ -1,29 +1,104 @@
-# Bookiro for Linux
+<div align="center">
 
-A local library for reading, audiobooks and podcasts. Linux preview for Qt 6 and Omarchy. **Manual setup required.** Install the companion app below before using the marketplace widget. Progress stays local unless you choose a sync folder. Linux devices can share it. The Android app cannot yet. See [supported features and limitations](PARITY.md). Left-click the bar button to toggle the compact panel. Middle-click to open or focus the tiled window. Right-click to play or pause. The reader, decoder, imports and torrents run outside the shell.
+<img src="share/mark.png" width="96" alt="">
 
-![Bookiro with a synthetic library](preview.png)
+# Bookiro
 
-![Compact Bookiro panel](compact.png)
+**Your books, audiobooks and podcasts in one beautiful Linux app.**
 
-## Install the companion app
+Pages that curl under your finger. A player that shows you the sound.<br>
+No account, no analytics, and your library stays on your machine.
+
+![Opening a book from the shelf in Bookiro and turning its pages](docs/bookiro.webp)
+
+</div>
+
+## A book that feels like one
+
+Pick a cover and the book lifts off the shelf, opens, and lies there with two pages side by side. Pull a corner and the paper bends with your hand, print on both sides, shadow and all. Let go halfway and it falls back. Or just press a key and read on.
+
+![A page in mid-turn, with the text on both sides of the paper](docs/book.png)
+
+- **Yours to set.** Three typefaces, any size, line spacing and four paper colors. Prefer to scroll? Switch to Scroll.
+- **Keep what matters.** Bookmarks, highlights, contents and search, and always back on the line where you left off.
+- **EPUB, PDF, comics and plain text**, plus DRM-free Kindle books through Calibre.
+
+## Listen on from where you stopped
+
+![The library, with an audiobook playing along the bottom](preview.png)
+
+- **See the sound.** The waveform shows pauses and chapters, so you can find your way back to a sentence. The bars in the Bookiro mark follow the voice.
+- **Fall asleep in peace.** The sleep timer ends with the chapter and fades out softly. One key gives you 15 more minutes.
+- **Podcasts too.** Search Apple Podcasts or paste any RSS feed, then stream or download.
+- **Media keys and speed**, with the speed remembered.
+
+## Small when you need the space
+
+<img src="docs/compact.png" width="380" align="right" alt="The compact Bookiro panel with a book open">
+
+Press **Ctrl+M** and the book moves into a small panel beside your work, on the same page. Drag it, snap it and resize it like any other window. It remembers where you put it.
+
+On [Omarchy](https://omarchy.org) you also get a button in the bar: left-click for the panel, middle-click for the library, right-click to play or pause. Bookiro can follow your desktop theme live, or wear its own black and lime.
+
+Made for the mouse, touchpad, touchscreen and keyboard, and for every window from a narrow tile to a full desktop. Press **?** for all the shortcuts.
+
+<br clear="right">
+
+## And a shelf that looks after itself
+
+- **Drop in a folder.** Bookiro lists what is there and never moves or changes your files.
+- **Missing titles and covers** are found online when you ask for it, and only certain matches are used.
+- **Pick up on another Linux machine.** Places, bookmarks and highlights sync through a folder you already share, for example with Syncthing.
+- **More ways in:** public Calibre catalogs (OPDS), direct links and torrents.
+- **English, Norwegian and Danish.**
+
+The first time you start Bookiro, a short illustrated book shows you around. It is a real one, so go ahead and pull the corner.
+
+![The introduction: a small illustrated book in Bookiro, with a page being turned](docs/welcome.png)
+
+## Install
+
+> **Linux preview. Manual setup required.** Build the companion app below before you enable the Omarchy bar button. The app also runs without it.
+
+On Arch or Omarchy, install what Bookiro is built with:
+
+```sh
+sudo pacman -S --needed base-devel cmake git qt6-base qt6-declarative qt6-multimedia qt6-multimedia-ffmpeg qt6-svg qt6-wayland ffmpeg python dbus
+```
+
+Then build, test and install it into your home folder:
 
 ```sh
 git clone https://github.com/trollieske/bookiro-linux.git
 cd bookiro-linux
-```
-
-On Arch, build with base-devel, cmake, Qt 6 (base, declarative, multimedia, multimedia-ffmpeg, svg and wayland), FFmpeg, Python 3 and D-Bus. Install layer-shell-qt before building to anchor the compact panel on Wayland. Add python-gobject, python-cairo and poppler-glib for PDF, libarchive for comics, Calibre for DRM-free Kindle conversions, libtorrent-rasterbar with Python bindings for torrents, curl for direct remote imports and Avahi for local discovery. The bar widget requires Omarchy, Quickshell and dbus-send. The app can run without the widget.
-
-Run from the project root. The app must be on PATH before enabling the bar button.
-
-```sh
 bin/test
 cmake --install build --prefix "$HOME/.local"
 bookiro
 ```
 
-Enable Bookiro through Omarchy Plugins after installing the app. Alternatively, install the widget manually into a new plugin directory.
+`bin/test` builds the app and takes some minutes. `bin/build` only builds it. `~/.local/bin` must be on your PATH.
+
+<details>
+<summary><b>Optional packages</b></summary>
+
+<br>
+
+| For | Install |
+| --- | --- |
+| PDF | python-gobject, python-cairo, poppler-glib |
+| Comics | libarchive |
+| DRM-free Kindle books | calibre |
+| Torrents | libtorrent-rasterbar with its Python bindings |
+| Direct links | curl |
+| Finding servers on your network | avahi |
+
+Qt 6.10 or newer is recommended. From that version on, a podcast stream that goes silent is given up and opened again.
+
+</details>
+
+### The Omarchy bar button
+
+Enable Bookiro in Omarchy Plugins after installing the app, or install the widget by hand:
 
 ```sh
 id=io.github.trollieske.bookiro
@@ -34,34 +109,33 @@ mkdir "$target" &&
   omarchy plugin enable "$id" --section right
 ```
 
-## Use
+The widget needs Omarchy, Quickshell and dbus-send. Reading, decoding, imports and torrents run outside the shell.
 
-- Open Settings → Follow Omarchy theme to use the live desktop palette. Turn it off for Bookiro black and lime. Settings → Welcome to Bookiro reopens the introduction.
-- The layout follows the window: a sidebar in wide windows, an icon rail in medium ones and a bottom bar in narrow ones and the compact panel.
-- Ctrl+M switches between compact and tiled views. Ctrl+H opens Home. Ctrl+P opens the player. Launch directly with `bookiro --compact`.
-- Drop files or a folder onto the window. Ctrl+O opens files and Ctrl+Shift+O imports a directory. The library references originals. Removing an entry leaves the original file alone.
-- Press Ctrl+1, Ctrl+2 or Ctrl+3 for books, audio or podcasts. Ctrl+G swaps grid and list. Ctrl+F or / searches the library or open book. The arrow keys walk the covers and Enter opens one. Right-click, long-press or use the ⋮ button for an item's menu. Press ? for the shortcut list.
-- In a book use Page Up, Page Down or Space to scroll, Left and Right to page through visible text, Ctrl+D for a bookmark or a selection highlight, F11 for full screen and Escape for the library. Ctrl+T opens the table of contents, Ctrl+B the bookmarks and Ctrl+E the text settings. Drag the slider below the page to move through the book.
-- Ctrl+Space toggles the player while reading. Settings (Ctrl+,) holds the skip interval. The player offers speed, a sleep timer and chapters when ffprobe finds them.
-- Ctrl+L opens Sources. Paste a feed or magnet, search Apple Podcasts, browse a public Calibre OPDS feed, find advertised LAN services or supply a direct remote file URL. Refresh podcasts manually. Download episodes from their individual menus.
-- Open a .torrent file or paste a magnet to queue a download. Only transfer material you have rights to. Peers can see your IP and receive pieces during download. Confirm before starting. Pause stops the job, resume rechecks the files. Queued jobs wait for manual resume after restart.
-- Settings → Sync with another device shares positions, bookmarks and highlights through a folder that you already keep in sync, for example with Syncthing. Bookiro checks it at start, every minute and on exit. Files are matched by content, so each device needs its own copy of the same file. The folder holds highlighted text unencrypted. See [the format](SYNC.md).
-- Settings exports to a new unencrypted Linux ZIP. This includes local media and podcast URLs, which may contain private tokens. Store it privately. Import only trusted Bookiro ZIPs. Linux import creates a separate media directory. Matching podcast progress can be replaced. See [port status](PARITY.md) for Android compatibility limits.
+## Your privacy
 
-![Welcome to Bookiro](welcome.png)
+No Bookiro account and no analytics. Your library, places and notes are kept in `~/.config/Bookiro`. Bookiro goes online when you use something that needs it:
 
-## Storage and network
+- **Podcasts** contact Apple for searches, and the show's own servers for feeds, pictures and episodes.
+- **Title and cover lookup** sends a title, creator or ISBN to Apple and Open Library, and to the National Library of Norway for Norwegian books. File paths are never sent.
+- **Torrents** show your IP address to peers. Only transfer what you have the rights to.
 
-Library metadata, paths, annotations, playback positions, feed and episode URLs and pending torrents are stored in the user settings file under ~/.config/Bookiro. The page and artwork cache (including the last parsed EPUB in plain text) lives under ~/.cache/bookiro. Downloads and restored media live under Bookiro in the system Downloads directory. Source passwords are sent to curl over stdin for the current transfer. Avoid credentials embedded in URLs. Plain HTTP and FTP are unencrypted.
+Backups and sync folders are not encrypted. The [guide](docs/GUIDE.md#storage-and-network) has every detail.
 
-Search sends the query to Apple. Requesting an Open Library cover sends the title to Open Library. Subscription, refresh and playback contact the chosen servers. Discovery uses Avahi. Torrent networking begins on confirmation or resume. The player exposes the current title and playback state on the session bus. No Bookiro account or analytics service is required.
+## Good to know
+
+This is a preview. Progress does not sync with the Android app yet, highlights work in text books but not in PDF and comics, and touch has not been tested on real hardware. [PARITY.md](PARITY.md) keeps an honest list of what works and what is missing. Found something? [Open an issue](https://github.com/trollieske/bookiro-linux/issues).
 
 ## Remove
 
-Disable the local widget with `omarchy plugin disable io.github.trollieske.bookiro`. Remove the local plugin folder created above. For an app installed using these instructions, inspect build/install_manifest.txt and remove the listed files under ~/.local. Keep the settings, downloads and backups if you want to retain your library.
+```sh
+omarchy plugin disable io.github.trollieske.bookiro
+rm -r ~/.config/omarchy/plugins/io.github.trollieske.bookiro
+```
 
-## Tests
+Then remove the files listed in `build/install_manifest.txt`. Your books are never touched. Settings are in `~/.config/Bookiro`, the cache in `~/.cache/bookiro` and downloads under Bookiro in your Downloads folder, should you want those gone as well.
 
-`bin/test -V` runs the Qt integration and Python tests with the desktop bus disconnected. Avoid starting a temporary session bus on a live desktop as this can activate duplicate Wayland portals. `python3 -B tests/local_network.py` and `timeout 30 python3 -B tests/local_torrent.py` exercise loopback transfers. The latter disables DHT, local discovery and port mapping. Optional integration inputs are BOOKIRO_TEST_MEDIA (a test folder of EPUB and MP3 files) and BOOKIRO_TEST_FEED_FILE (a local file holding a feed URL). These opt into muted playback and real feed requests. Keep logs private.
+## More
 
-The Linux code uses the MIT license. The Bookiro icon and logo from Android are separate brand assets. See [LICENSE](LICENSE). The [Android project](https://github.com/trollieske/bookiro) is separate.
+[Guide](docs/GUIDE.md) · [Status](PARITY.md) · [Sync format](SYNC.md) · [Bookiro for Android](https://github.com/trollieske/bookiro)
+
+The Linux code uses the [MIT license](LICENSE). The Bookiro icon and logo are separate brand assets. The pictures show a made-up library of classics, with text from *Alice's Adventures in Wonderland*.

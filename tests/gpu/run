@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+
+# Draws a .qml file on the real graphics chip, into a texture and never a window.
+#   tests/gpu/run scene.qml --size 1440x900 --dpr 2 --do '0:turn(1)' --shot 0,100,200 --out /tmp/x
+# `tests/gpu/run --help` lists the rest. The file is an Item and can `import Bookiro`
+# (the compiled interface) or a directory such as "../../src".
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+build="$root/build/gpu"
+{ cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DBOOKIRO_GPU=ON &&
+  cmake --build "$build" -j8 --target bookiro_gpu; } >"$root/build-gpu.log" 2>&1 || { tail -40 "$root/build-gpu.log" >&2; exit 1; }
+
+# No desktop, no bus, no settings: nothing here can reach the live Bookiro.
+unset DISPLAY WAYLAND_DISPLAY
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null
+home="$(mktemp -d)"
+trap 'rm -rf "$home"' EXIT
+export XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="${BOOKIRO_GPU_CACHE:-$home/cache}" XDG_STATE_HOME="$home/state" XDG_DATA_HOME="$home/data"
+"$build/tests/gpu/bookiro_gpu" "$@" </dev/null

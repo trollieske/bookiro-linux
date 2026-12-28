@@ -1,10 +1,13 @@
 <RCC>
     <qresource prefix="/">
-        <file alias="Main.qml">Main.qml</file>
-        <file>locator.js</file>
         <file>worker.py</file>
         <file alias="bookiro.png">../share/bookiro.png</file>
         <file alias="mark.png">../share/mark.png</file>
+        <file alias="mark-144.png">../share/mark-144.png</file>
+        <file>tale/light.svg</file>
+        <file>tale/voice.svg</file>
+        <file>tale/line.svg</file>
+        <file>tale/page.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
         <file alias="i18n/no.json">i18n/no.json</file>

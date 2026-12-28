@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+
+# Rebuilds the compiled shaders after a change to their source. They are
+# committed, so building Bookiro doesn't need qt6-shadertools.
+cd "$(dirname "$0")/../src/shaders"
+qsb="$(command -v qsb || echo /usr/lib/qt6/bin/qsb)"
+for source in *.frag *.vert; do
+  [[ -e $source ]] || continue
+  "$qsb" --qt6 -o "$source.qsb" "$source"
+done

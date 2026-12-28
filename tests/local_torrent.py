@@ -26,4 +26,16 @@ with tempfile.TemporaryDirectory() as root:
     handle = peer.add_torrent(params)
     rows = worker.torrent(str(torrent), root/'download', config, ('127.0.0.1',peer.listen_port()))
     assert len(rows)==1 and Path(rows[0]['key']).read_bytes()==source.read_bytes()
+    # A magnet tells nothing until it has the list of files from the other side.
+    magnet = lt.make_magnet_uri(handle)
+    rows = worker.torrent(magnet, root/'magnet', config, ('127.0.0.1',peer.listen_port()))
+    assert len(rows)==1 and Path(rows[0]['key']).read_bytes()==source.read_bytes()
+    # Too much for the budget: not a byte is written.
+    worker.TORRENT_SIZE = 1000
+    try:
+        worker.torrent(magnet, root/'refused', config, ('127.0.0.1',peer.listen_port()))
+        raise SystemExit('The budget was not kept')
+    except ValueError as error:
+        assert 'too large' in str(error)
+    assert not [file for file in (root/'refused').rglob('*') if file.is_file()]
     print('Loopback transfer and import passed')

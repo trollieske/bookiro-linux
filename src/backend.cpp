@@ -5,6 +5,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
@@ -61,6 +62,100 @@ void Backend::remove(QString key) {
     persist();
 }
 
+QVariantList Backend::take(const QStringList &keys) {
+    const QSet<QString> gone(keys.begin(), keys.end());
+    QVariantList taken, kept;
+    for (int i = 0; i < rows.size(); ++i) {
+        if (gone.contains(rows[i].toMap()["key"].toString())) taken.append(QVariantMap{{"at", i}, {"row", rows[i]}});
+        else kept.append(rows[i]);
+    }
+    rows = kept;
+    persist();
+    return taken;
+}
+
+void Backend::putBack(const QVariantList &taken) {
+    QSet<QString> present;
+    for (const auto &row : std::as_const(rows)) present.insert(row.toMap()["key"].toString());
+    for (const auto &item : taken) {
+        const auto row = item.toMap()["row"].toMap();
+        // It may have been imported again meanwhile.
+        if (present.contains(row["key"].toString())) continue;
+        rows.insert(qBound(0, item.toMap()["at"].toInt(), int(rows.size())), row);
+    }
+    persist();
+}
+
+void Backend::rename(QString key, QString title, QString author) {
+    for (auto &item : rows) {
+        auto row = item.toMap();
+        if (row["key"] != key) continue;
+        row["title"] = title;
+        row["author"] = author;
+        row["edited"] = true;
+        item = row;
+    }
+    persist();
+}
+
+QVariantList Backend::describe(const QVariantList &changes) {
+    QHash<QString, QVariantMap> wanted;
+    for (const auto &item : changes) wanted.insert(item.toMap()["key"].toString(), item.toMap());
+    QVariantList before;
+    for (auto &item : rows) {
+        auto row = item.toMap();
+        const auto change = wanted.constFind(row["key"].toString());
+        if (change == wanted.constEnd()) continue;
+        QVariantMap old{{"key", row["key"]}};
+        for (const char *field : {"title", "author", "cover", "edited", "picked"}) {
+            if (!change->contains(field)) continue;
+            old[field] = row[field];
+            const auto value = change->value(field);
+            // A mark that isn't set isn't there.
+            if (value.isNull() || (value.typeId() == QMetaType::Bool && !value.toBool())) row.remove(field);
+            else row[field] = value;
+        }
+        before.append(old);
+        item = row;
+    }
+    persist();
+    return before;
+}
+
+// What is known already stays where it is, and keeps what a new look at the
+// file can't tell: names someone wrote, and a cover found elsewhere.
+int Backend::merge(const QString &op, QVariantList incoming) {
+    QHash<QString, int> places;
+    for (int i = 0; i < rows.size(); ++i) places.insert(rows[i].toMap()["key"].toString(), i);
+    QVariantList fresh;
+    for (const auto &item : std::as_const(incoming)) {
+        auto row = item.toMap();
+        const auto place = places.constFind(row["key"].toString());
+        if (place == places.constEnd()) {
+            fresh.append(row);
+            continue;
+        }
+        const auto old = rows[*place].toMap();
+        const bool guessed = op == "scan" && row["title"] == QFileInfo(row["key"].toString()).completeBaseName();
+        if (old["edited"].toBool() || guessed) {
+            for (const char *field : {"title", "author", "edited"})
+                if (old.contains(field)) row[field] = old[field];
+        }
+        // A cover someone chose, as long as it is still there.
+        const bool picked = old["picked"].toBool() && QFileInfo::exists(QUrl(old["cover"].toString()).toLocalFile());
+        if (picked) row["picked"] = true;
+        if ((picked || row["cover"].toString().isEmpty()) && old.contains("cover")) row["cover"] = old["cover"];
+        rows[*place] = row;
+    }
+    rows = fresh + rows;
+    persist();
+    return fresh.size();
+}
+
+void Backend::settle(const QString &op) {
+    if (working.removeOne(op)) emit workingChanged();
+}
+
 QVariant Backend::get(QString key, QVariant fallback) const {
     return settings.value("state/" + QString::fromLatin1(key.toUtf8().toHex()), fallback);
 }
@@ -76,6 +171,13 @@ QString Backend::fingerprint(QString name) const {
 
 QString Backend::path(QUrl url) const { return url.toLocalFile(); }
 QUrl Backend::local(QString name) const { return QUrl::fromLocalFile(name); }
+bool Backend::exists(QUrl url) const { return QFileInfo::exists(url.toLocalFile()); }
+
+bool Backend::discard(QUrl url) const {
+    const QFileInfo file(url.toLocalFile());
+    const auto ours = QFileInfo(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/Bookiro/Podcasts").canonicalFilePath();
+    return !ours.isEmpty() && file.isFile() && !file.isSymLink() && file.canonicalPath() == ours && QFile::remove(file.filePath());
+}
 
 void Backend::start() {
     if (qApp->applicationName() != "bookiro") return;
@@ -84,11 +186,19 @@ void Backend::start() {
 
 void Backend::OpenFiles(const QStringList &paths) {
     emit activate(paths.contains("--compact"));
+    QStringList media;
     for (const auto &arg : paths) {
         if (arg.startsWith("--")) continue;
         const QFileInfo file(arg);
-        if (file.exists() && (file.isFile() || file.isDir())) run("scan", file.absoluteFilePath());
+        if (file.exists() && (file.isFile() || file.isDir())) media << file.absoluteFilePath();
     }
+    bring(media);
+}
+
+// Files and folders for the library. Several are one job, with a list for a path.
+void Backend::bring(const QStringList &paths) {
+    if (paths.size() == 1) run("scan", paths.first());
+    else if (!paths.isEmpty()) run("scan", QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(paths)).toJson(QJsonDocument::Compact)));
 }
 
 void Backend::stopTransfer() {
@@ -127,12 +237,14 @@ void Backend::run(QString op, QString src, int page) {
         reader = process;
     }
     connect(process, &QProcess::readyReadStandardOutput, this, [=] {
+        // Looking up a library and a torrent take hours, so only standing still ends them.
+        if (auto *limit = process->findChild<QTimer *>("limit"); limit && (op == "lookups" || op == "torrent")) limit->start();
         while (process->canReadLine()) {
             auto line = process->readLine();
             if (process->property("cancel").toBool()) continue;
-            const auto data = QJsonDocument::fromJson(line).object().toVariantMap();
+            auto data = QJsonDocument::fromJson(line).object().toVariantMap();
             if (data.isEmpty() || data.contains("error")) {
-                emit failed(data.value("error", tr("Invalid media response")).toString(), op);
+                emit failed(data.value("error", tr("Invalid media response")).toString(), op, src);
                 continue;
             }
             if (data.contains("rows")) {
@@ -147,9 +259,7 @@ void Backend::run(QString op, QString src, int page) {
                     if (!keys.contains(key)) incoming.append(item);
                     keys.insert(key);
                 }
-                rows.removeIf([&](const QVariant &v){ return keys.contains(v.toMap()["key"].toString()); });
-                rows = incoming + rows;
-                persist();
+                data["added"] = merge(op, incoming);
             }
             emit result(op, op == "remote" ? QString{} : src, data);
         }
@@ -159,7 +269,8 @@ void Backend::run(QString op, QString src, int page) {
             if (process == transfer) { transfer = nullptr; emit transferEnded(); }
             if (process == reader) reader = nullptr;
             if (queued) { --importing; nextImport(); }
-            emit failed(process->errorString(), op);
+            emit failed(process->errorString(), op, src);
+            settle(op);
             process->deleteLater();
         }
     });
@@ -168,9 +279,14 @@ void Backend::run(QString op, QString src, int page) {
         if (queued) { --importing; nextImport(); }
         if (process == transfer) { transfer = nullptr; emit transferEnded(); }
         if (process == reader) reader = nullptr;
-        if (code && !process->property("cancel").toBool()) emit failed(tr("Media job failed"), op);
+        if (code && !process->property("cancel").toBool()) emit failed(tr("Media job failed"), op, src);
+        settle(op);
         process->deleteLater();
     });
+    if (!QStringList{"read", "sync", "chapters", "torrent"}.contains(op)) {
+        working.append(op);
+        emit workingChanged();
+    }
     QFile script(":/worker.py");
     if (!script.open(QIODevice::ReadOnly)) qFatal("Worker missing");
     const QJsonObject job{{"op",op},{"src",src},{"page",qMax(page,0)},
@@ -201,45 +317,16 @@ void Backend::launch(QProcess *process) {
     process->write(process->property("job").toByteArray());
     process->closeWriteChannel();
     const auto op = process->property("op").toString();
-    if (op == "torrent") return;
     // Copying or reading a large library takes its time. Everything else is quick or stuck.
-    const bool slow = QStringList{"scan", "backup", "restore", "offline", "acquire"}.contains(op);
-    auto *limit = new QTimer(process);
-    limit->setSingleShot(true);
-    connect(limit, &QTimer::timeout, process, [process] { stopWorker(process); });
-    limit->start(slow ? 3600000 : 150000);
-}
-
-#include <QWindow>
-#include <QGuiApplication>
-#ifdef BOOKIRO_LAYER_SHELL
-#include <LayerShellQt/Window>
-#endif
-
-void Backend::configurePanel(QObject *object) {
-    auto *window = qobject_cast<QWindow *>(object);
-    if (!window) return;
-    auto *screen = QGuiApplication::screenAt(QCursor::pos());
-    if (!screen) screen = QGuiApplication::primaryScreen();
-    if (!screen) return;
-    const QRect area = screen->availableGeometry();
-    QSize size(qMin(484, area.width()-24), qMin(674, area.height()-64));
-    window->resize(size);
-#ifdef BOOKIRO_LAYER_SHELL
-    if (QGuiApplication::platformName().startsWith("wayland")) {
-        using Layer = LayerShellQt::Window;
-        auto *layer = Layer::get(window);
-        layer->setScope("bookiro-compact");
-        layer->setLayer(Layer::LayerTop);
-        layer->setAnchors(Layer::Anchors(Layer::AnchorTop) | Layer::AnchorRight);
-        layer->setExclusiveZone(0);
-        layer->setMargins(QMargins(0, 8, 10, 0));
-        layer->setDesiredSize(size);
-        layer->setKeyboardInteractivity(Layer::KeyboardInteractivityOnDemand);
-        layer->setActivateOnShow(true);
-        layer->setWantsToBeOnActiveScreen(true);
-        return;
-    }
-#endif
-    window->setPosition(area.right()-size.width()-10, area.top()+8);
+    const bool slow = QStringList{"scan", "backup", "restore", "offline", "acquire", "remote"}.contains(op);
+    const auto end = [process](int after) {
+        auto *limit = new QTimer(process);
+        limit->setSingleShot(true);
+        connect(limit, &QTimer::timeout, process, [process] { stopWorker(process); });
+        limit->start(after);
+        return limit;
+    };
+    end(slow ? 3600000 : op == "lookups" || op == "torrent" ? patience : 150000)->setObjectName("limit");
+    // The worker ends a torrent after a day. This is for one that doesn't.
+    if (op == "torrent") end(25 * 3600000);
 }

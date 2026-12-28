@@ -4,6 +4,8 @@ set -euo pipefail
 # Arguments go to ctest, so `bin/test -V` shows every Qt test function as it runs.
 root="$(cd "$(dirname "$0")/.." && pwd)"
 "$root/bin/build"
+# A test may crash on purpose. That is no news for the desktop, which announces every core dump.
+prlimit --core=1: --pid $$ 2>/dev/null || true
 # Keep offscreen tests away from the desktop portal and session services.
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null
 export QT_QUICK_BACKEND=software

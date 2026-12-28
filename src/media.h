@@ -75,9 +75,10 @@ public:
 signals:
     void Seeked(qlonglong Position);
 public slots:
-    void PlayPause() { QMetaObject::invokeMethod(parent(),"toggle"); }
-    void Play() { if (status() != "Playing") PlayPause(); }
-    void Pause() { if (status() == "Playing") PlayPause(); }
+    void PlayPause() { QMetaObject::invokeMethod(parent(),"playPause"); }
+    // While it waits for the network it isn't playing, but is asked to.
+    void Play() { if (!parent()->property("going").toBool()) PlayPause(); }
+    void Pause() { if (parent()->property("going").toBool()) PlayPause(); }
     void Stop() { Pause(); }
     void Previous() { Seek(-15000000); }
     void Next() { Seek(15000000); }

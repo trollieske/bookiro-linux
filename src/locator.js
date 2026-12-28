@@ -122,5 +122,18 @@ function find(doc, locator) {
         page++;
     }
     const size = doc.chunks[page].length;
-    return { page: page, start: Math.min(from, size), end: Math.min(to, size) };
+    // A highlight over the end of the part goes on into the next.
+    return { page: page, start: Math.min(from, size), end: from > size ? size : to };
+}
+
+// Whether a highlight still lies on its own words, in a text that may be read
+// from the file in another way than when it was made.
+function fits(doc, mark) {
+    const words = mark.locator?.text?.highlight;
+    if (!doc.chunks || !words || !(mark.end > mark.start))
+        return true;
+    let text = (doc.chunks[mark.page] || "").slice(mark.start, mark.end);
+    for (let page = mark.page, left = mark.end - (doc.chunks[page] || "").length; left > 0 && ++page < doc.chunks.length; left -= doc.chunks[page].length)
+        text += doc.chunks[page].slice(0, left);
+    return squash(text.slice(0, 4000)) === squash(words);
 }
