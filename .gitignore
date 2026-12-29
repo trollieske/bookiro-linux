@@ -2,3 +2,4 @@
 /build-gpu.log
 __pycache__/
 /build-old/
+*.qsb

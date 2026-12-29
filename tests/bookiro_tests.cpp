@@ -501,6 +501,26 @@ private slots:
 
     // The speed and sleep menus are made on the first click. They must open in
     // the same place then as later, and take a choice and Escape.
+    // The marketplace review asked for no compiled shader in the repository: each one the interface
+    // names is built from its source, and none is checked in next to it.
+    void theShadersAreBuiltFromSource() {
+        const QDir sources(QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath());
+        QCOMPARE(QDir(sources.filePath("shaders")).entryList({"*.qsb"}), QStringList());
+        static const QRegularExpression named("qrc:(/Bookiro/shaders/([^\"]+)\\.qsb)");
+        int found = 0;
+        for (const QString &name : sources.entryList({"*.qml"})) {
+            QFile file(sources.filePath(name));
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const QString text = QString::fromUtf8(file.readAll());
+            for (auto it = named.globalMatch(text); it.hasNext(); ++found) {
+                const auto match = it.next();
+                QVERIFY2(QFile::exists(":" + match.captured(1)), qPrintable(match.captured(1)));
+                QVERIFY2(sources.exists("shaders/" + match.captured(2)), qPrintable(match.captured(2)));
+            }
+        }
+        QVERIFY(found >= 6);
+    }
+
     void playerMenusOpenOnTheFirstClick() {
         Stage app;
         QVERIFY(app.ready());

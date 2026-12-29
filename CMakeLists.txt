@@ -9,7 +9,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Multimedia Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Multimedia ShaderTools Test)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -38,19 +38,22 @@ foreach(file ${bookiro_qml})
   get_filename_component(name ${file} NAME)
   set_source_files_properties(${file} PROPERTIES QT_RESOURCE_ALIAS ${name})
 endforeach()
-# The compiled shaders are committed, see bin/shaders.
-file(GLOB bookiro_shaders RELATIVE ${CMAKE_SOURCE_DIR} CONFIGURE_DEPENDS src/shaders/*.qsb)
-foreach(file ${bookiro_shaders})
-  get_filename_component(name ${file} NAME)
-  set_source_files_properties(${file} PROPERTIES QT_RESOURCE_ALIAS shaders/${name})
-endforeach()
 qt_add_qml_module(bookiro_core
   URI Bookiro
   RESOURCE_PREFIX /
   OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/qml/Bookiro
   NO_PLUGIN
-  QML_FILES ${bookiro_qml}
-  RESOURCES ${bookiro_shaders})
+  QML_FILES ${bookiro_qml})
+
+# The shaders are compiled from their source in every build, by the qsb of the
+# Qt that Bookiro is built with. No compiled shader is kept in the repository.
+file(GLOB bookiro_shaders RELATIVE ${CMAKE_SOURCE_DIR} CONFIGURE_DEPENDS src/shaders/*.frag src/shaders/*.vert)
+set(bookiro_shader_names ${bookiro_shaders})
+list(TRANSFORM bookiro_shader_names REPLACE "^src/(.*)$" "\\1.qsb")
+qt_add_shaders(bookiro_core bookiro_shaders
+  PREFIX /Bookiro
+  FILES ${bookiro_shaders}
+  OUTPUTS ${bookiro_shader_names})
 
 # The whole library: nothing calls the compiled interface by name, so the linker
 # would drop it, and Bookiro would quietly parse the QML at run time instead.

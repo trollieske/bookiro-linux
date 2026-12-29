@@ -63,7 +63,7 @@ The first time you start Bookiro, a short illustrated book shows you around. It 
 On Arch or Omarchy, install what Bookiro is built with:
 
 ```sh
-sudo pacman -S --needed base-devel cmake git qt6-base qt6-declarative qt6-multimedia qt6-multimedia-ffmpeg qt6-svg qt6-wayland ffmpeg python dbus
+sudo pacman -S --needed base-devel cmake git qt6-base qt6-declarative qt6-multimedia qt6-multimedia-ffmpeg qt6-shadertools qt6-svg qt6-wayland ffmpeg python dbus
 ```
 
 Then build, test and install it into your home folder:
