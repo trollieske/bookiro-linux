@@ -28,9 +28,11 @@ MB = 1024 ** 2
 # Seconds. Bookiro kills the process a little later, which would leave partial files.
 LIMIT = 140
 LONG_LIMIT = 3590
-LONG_JOBS = 'scan backup restore offline acquire remote'.split()
+LONG_JOBS = 'scan backup restore offline acquire'.split()
 # These last as long as they move on, which Bookiro sees to.
-ENDLESS = 'torrent lookups'.split()
+ENDLESS = 'torrent lookups survey grab follow'.split()
+# These are in servers.py, which the rest has no use for.
+SERVERS = 'browse survey grab follow forget'.split()
 APPLE = 'https://itunes.apple.com/'
 LIBRARY = 'https://openlibrary.org/'
 FEEDS = 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.2'
@@ -1281,8 +1283,8 @@ def spoken(row):
         files = sorted(file for file in path.parent.iterdir() if file.suffix.lower()[1:] in AUDIO) if row.get('shared') else [path]
         length, begun = 0, time.monotonic()
         for file in files:
-            told = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-show_entries',
-                'format=duration:format_tags=genre', '-of', 'json', str(file)], timeout=12, stderr=subprocess.DEVNULL)).get('format', {})
+            told = json.loads(listing(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-show_entries',
+                'format=duration:format_tags=genre', '-of', 'json', str(file)], limit=12)).get('format', {})
             genre = ' '.join(str(value) for value in told.get('tags', {}).values())
             length += float(told.get('duration', 0))
             # Longer than any ordinary record.
@@ -1493,56 +1495,39 @@ def catalog(url):
     return links[:500]
 
 
-def remote(entry, root, cache):
-    """Use curl's protocol handlers. Credentials are passed only over stdin."""
-    url = entry['url']
-    parts = urlsplit(url)
-    if parts.scheme not in ('ftp','ftps','sftp','smb','https','http') or not parts.hostname or parts.username:
-        raise ValueError('Enter a server URL without credentials')
-    name = Path(unquote(parts.path)).name
-    if Path(name).suffix.lower()[1:] not in BOOKS+AUDIO or '\\' in name or any(ord(c)<32 for c in name):
-        raise ValueError('Enter a direct book or audio file URL')
-    folder = root / 'Sources' / digest(url)[:16]
-    folder.mkdir(parents=True,exist_ok=True)
-    # An unfollowed redirect would be saved as if it were the book.
-    args = ['curl','-q','--fail','--location','--max-redirs','5','--proto-redir','=https' if parts.scheme=='https' else '=http,https','--silent','--show-error','--globoff','--speed-limit','1','--speed-time','60','--connect-timeout','15','--max-filesize',str(4*1024*MB)]
-    config = b''
-    if entry.get('user'):
-        if parts.scheme in ('http','ftp'):
-            raise ValueError('Use HTTPS or FTPS for authentication')
-        credential = entry['user']+':'+entry.get('secret','')
-        if any(ord(c)<32 for c in credential):
-            raise ValueError('Invalid credentials')
-        config = ('user = '+json.dumps(credential,ensure_ascii=False)+'\n').encode()
-        args.extend(['--config','-'])
-    with tempfile.NamedTemporaryFile(dir=folder,delete=False) as tmp:
-        try:
-            proc = subprocess.run(args+['--url',url],input=config,stdout=tmp,stderr=subprocess.PIPE,timeout=3580)
-            if proc.returncode:
-                told = proc.stderr.decode(errors='replace')
-                status = re.search(r'returned error: (\d{3})', told)
-                known = {6: 'Name or service not known', 7: 'Connection refused', 18: 'The connection was lost', 28: 'timed out',
-                         56: 'The connection was lost', 63: 'File too large', 67: 'HTTP Error 401: Unauthorized', 78: 'HTTP Error 404: Not Found'}
-                raise ValueError(f'HTTP Error {status[1]}: refused' if status else known.get(proc.returncode, told[:200]))
-            os.replace(tmp.name, folder/name)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
-    return received(folder/name,cache)
+KINDS = {'_smb._tcp': 'smb', '_sftp-ssh._tcp': 'sftp', '_ftp._tcp': 'ftp', '_webdav._tcp': 'http', '_webdavs._tcp': 'https', '_calibre._tcp': 'http'}
 
 
 def services():
-    result = subprocess.run(['avahi-browse','-arpt'],stdout=subprocess.PIPE,timeout=10)
-    found = []
-    for line in result.stdout.decode(errors='replace').splitlines():
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask(kind):
+        # One kind at a time. Asked for all, it waits for every lamp in the house that doesn't answer.
+        try:
+            return listing(['avahi-browse', '-rpt', kind], limit=8)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return b''
+    with ThreadPoolExecutor(len(KINDS)) as pool:
+        told = b'\n'.join(pool.map(ask, KINDS))
+    found = {}
+    for line in told.decode(errors='replace').splitlines():
         fields = line.split(';')
         if len(fields)<9 or fields[0]!='=' or fields[2]!='IPv4':
             continue
-        scheme = {'_smb._tcp':'smb','_sftp-ssh._tcp':'sftp','_ftp._tcp':'ftp','_webdav._tcp':'http','_webdavs._tcp':'https','_calibre._tcp':'http'}.get(fields[4])
+        scheme = KINDS.get(fields[4])
         if scheme:
-            url = f'{scheme}://{fields[7]}:{fields[8]}/'
+            # Its name outlives the address, where this machine can look it up.
+            host = fields[7]
+            try:
+                if socket.gethostbyname(fields[6]) == host:
+                    host = fields[6]
+            except (OSError, UnicodeError):
+                pass
+            url = f'{scheme}://{host}:{fields[8]}/'
             name = re.sub(r'\\(\d{3}|.)', lambda m: chr(int(m[1])) if len(m[1]) == 3 else m[1], fields[3])
-            found.append(dict(title=name+' · '+url, link=url))
-    return found[:100]
+            found.setdefault(url, dict(title=name, link=url, scheme=scheme, books=fields[4] == '_calibre._tcp'))
+    return list(found.values())[:100]
 
 
 def android_index(z):
@@ -1942,6 +1927,12 @@ def sync(job, cache):
     return dict(synced=changes, skipped=skipped)
 
 
+def servers():
+    """Bookiro passes servers.py along when the job is about one."""
+    source = sys.argv[1] if sys.argv[0] == '-c' and len(sys.argv) > 1 else Path(__file__).with_name('servers.py').read_text()
+    exec(compile(source, 'servers.py', 'exec'), globals())
+
+
 def main(job):
     op, src = job['op'], job['src']
     path = Path(src)
@@ -1973,7 +1964,12 @@ def main(job):
     elif op == 'sync':
         # Background work, so a missing folder is a status and not an alert.
         try:
-            emit(**sync(json.loads(src), cache))
+            wanted = json.loads(src)
+            if wanted.get('server'):
+                servers()
+                emit(**shared(wanted, cache))  # noqa: F821
+            else:
+                emit(**sync(wanted, cache))
         except (OSError, ValueError) as error:
             emit(synced=[], problem=explain(error))
     elif op == 'backup':
@@ -1986,10 +1982,11 @@ def main(job):
                 raise ValueError('The backup is damaged') from None
             raise
         emit(rows=rows)
-    elif op == 'remote':
-        emit(rows=remote(json.loads(src),Path(job['downloads']),cache))
+    elif op in SERVERS:
+        servers()
+        serve(job, cache)  # noqa: F821
     elif op == 'services':
-        emit(choices=services())
+        emit(nearby=services())
     elif op == 'discover':
         emit(choices=discover(src))
     elif op == 'catalog':
@@ -2029,20 +2026,20 @@ def main(job):
         emit(rows=torrent(src, Path(job['downloads']) / hashlib.sha256(src.encode()).hexdigest()[:16], cache=cache))
     elif op == 'chapters':
         try:
-            result = subprocess.check_output(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
-                                              '-show_chapters', '-of', 'json', src], timeout=12, stderr=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError):
+            result = listing(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
+                              '-show_chapters', '-of', 'json', src], size=16 * MB, limit=12)
+        except (OSError, ValueError, subprocess.SubprocessError):
             result = b'{}'  # Chapters are a bonus. The player reports a file it can't play.
         art = ''
         target = cache / (digest(src+str(path.stat().st_mtime_ns))+'-1200.jpg')
         if not target.exists():
             try:
-                picture = subprocess.run(['ffmpeg','-nostdin','-v','error','-protocol_whitelist','file',
+                picture = listing(['ffmpeg','-nostdin','-v','error','-protocol_whitelist','file',
                     '-i',src,'-map','0:v:0','-frames:v','1','-vf',"scale='min(1200,iw)':-2",'-f','image2pipe',
-                    '-vcodec','mjpeg','-'],capture_output=True,timeout=6)
-                if picture.returncode==0 and picture.stdout.startswith(b'\xff\xd8'):
-                    store(target, picture.stdout)
-            except (OSError,subprocess.TimeoutExpired):
+                    '-vcodec','mjpeg','-'],size=12*MB,limit=6)
+                if picture.startswith(b'\xff\xd8'):
+                    store(target, picture)
+            except (OSError,ValueError,subprocess.SubprocessError):
                 pass
         if target.exists():
             art = target.as_uri()
@@ -2055,7 +2052,7 @@ def main(job):
 def explain(error):
     """One sentence for the reader instead of Python's own words."""
     packages = dict(bsdtar='libarchive', curl='curl', ffprobe='FFmpeg', libtorrent='libtorrent-rasterbar')
-    packages |= {'ebook-convert': 'Calibre', 'avahi-browse': 'Avahi'}
+    packages |= {'ebook-convert': 'Calibre', 'avahi-browse': 'Avahi', 'smbclient': 'smbclient'}
     if isinstance(error, (FileNotFoundError, ImportError)):
         missing = str(getattr(error, 'filename', None) or getattr(error, 'name', None) or '')
         if missing in packages:

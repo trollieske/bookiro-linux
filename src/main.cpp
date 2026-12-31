@@ -28,7 +28,7 @@
 #include "translator.h"
 #include "waveform.h"
 
-#define VERSION "0.7.1"
+#define VERSION "0.8.0"
 
 int main(int argc, char *argv[]) {
     // A question gets an answer, and not the whole library in a window.

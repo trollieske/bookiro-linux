@@ -26,7 +26,9 @@ with tempfile.TemporaryDirectory() as d:
     assert Path(worker.urlsplit(output.pop()['offline']).path).read_bytes()==b'Bookiro'
     assert worker.catalog(url+'opds')[0]['link']==url+'demo.epub'
     (root/"Nordic.txt").write_text("Å")
-    assert worker.remote(dict(url=url+"Nordic.txt"),root,root)[0]["title"]=="Nordic"
+    asked=worker.json.dumps(dict(id=1,server=dict(url=url),entries=[dict(name="Nordic.txt",url=url+"Nordic.txt",folder=False,size=-1,time=0,exact=False,link=False)]))
+    worker.main(dict(job,op='grab',src=asked,downloads=str(root/'got')))
+    assert [row["title"] for data in output for row in data.get("rows",[])]==["Nordic"], output
     server.shutdown()
     server.server_close()
     print('Feed, offline download and OPDS passed')

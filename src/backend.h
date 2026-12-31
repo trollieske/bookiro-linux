@@ -16,6 +16,8 @@ public:
     QVariantList library() const { return rows; }
     Q_INVOKABLE void run(QString op, QString src, int page = 0);
     Q_INVOKABLE void stopTransfer();
+    // Ends what a server is asked for.
+    Q_INVOKABLE void stop(const QString &op);
     Q_INVOKABLE void remove(QString key);
     // Out of the library, and back to where they were.
     Q_INVOKABLE QVariantList take(const QStringList &keys);

@@ -1,6 +1,7 @@
 <RCC>
     <qresource prefix="/">
         <file>worker.py</file>
+        <file>servers.py</file>
         <file alias="bookiro.png">../share/bookiro.png</file>
         <file alias="mark.png">../share/mark.png</file>
         <file alias="mark-144.png">../share/mark-144.png</file>

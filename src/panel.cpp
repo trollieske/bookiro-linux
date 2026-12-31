@@ -1,5 +1,6 @@
 #include "panel.h"
 #include <QCursor>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QGuiApplication>
 #include <QJsonArray>
@@ -89,31 +90,52 @@ bool Panel::eventFilter(QObject *object, QEvent *event) {
     return QObject::eventFilter(object, event);
 }
 
-// One request on a connection of its own, as Hyprland wants it.
+namespace {
+
+// One request on a connection of its own, as Hyprland wants it. It has this long to connect
+// and answer, however it divides that, and closes the connection when it has said it all.
+// Anything late, cut short or longer than this counts as no answer.
+constexpr int patience = 400;
+constexpr qint64 longest = 4 * 1024 * 1024;
+
+QByteArray whole(QLocalSocket *socket) {
+    const bool ended = socket->isOpen() && socket->state() == QLocalSocket::UnconnectedState;
+    return ended && socket->bytesAvailable() <= longest ? socket->readAll() : QByteArray();
+}
+
+} // namespace
+
 void Panel::ask(const QByteArray &request, std::function<void(const QByteArray &)> then, bool wait) {
     auto *socket = new QLocalSocket(this);
+    // Full, it takes in no more.
+    socket->setReadBufferSize(longest + 1);
     if (wait) {
-        QByteArray reply;
+        const QDeadlineTimer end(patience);
         socket->connectToServer(m_socket);
-        if (socket->waitForConnected(200)) {
+        if (socket->waitForConnected(patience)) {
             socket->write(request);
-            while (socket->waitForReadyRead(200)) reply += socket->readAll();
+            while (socket->state() == QLocalSocket::ConnectedState && socket->bytesAvailable() <= longest && !end.hasExpired())
+                socket->waitForReadyRead(int(end.remainingTime()));
         }
+        const auto reply = whole(socket);
         delete socket;
         then(reply);
         return;
     }
-    const auto done = [this, socket, then] {
+    const auto done = [socket, then] {
         if (socket->property("done").toBool()) return;
         socket->setProperty("done", true);
-        const auto reply = socket->isOpen() ? socket->readAll() : QByteArray();
+        const auto reply = whole(socket);
         socket->deleteLater();
         then(reply);
     };
     connect(socket, &QLocalSocket::connected, socket, [socket, request] { socket->write(request); });
     connect(socket, &QLocalSocket::disconnected, this, done);
-    connect(socket, &QLocalSocket::errorOccurred, this, done);
-    QTimer::singleShot(400, socket, done);
+    connect(socket, &QLocalSocket::errorOccurred, this, [done](QLocalSocket::LocalSocketError error) {
+        // The end of an answer is told as an error first, while the connection still counts as open.
+        if (error != QLocalSocket::PeerClosedError) done();
+    });
+    QTimer::singleShot(patience, socket, done);
     socket->connectToServer(m_socket);
 }
 

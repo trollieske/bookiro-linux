@@ -521,6 +521,21 @@ class MediaTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             worker.listing(['false'])
 
+    def test_the_network_list_has_a_limit(self):
+        from unittest.mock import patch
+        tools = self.root / 'bin'
+        tools.mkdir()
+        tool = tools / 'avahi-browse'
+        with patch.dict('os.environ', PATH=f'{tools}:/usr/bin:/bin'):
+            for script, found in (("echo '=;eth0;IPv4;Shelf;_ftp._tcp;local;shelf.local;192.0.2.1;21;'", 1), ('exit 1', 0)):
+                tool.write_text(f'#!/bin/sh\n{script}\n')
+                tool.chmod(0o755)
+                rows = worker.services()
+                self.assertEqual([(row['title'], row['link'], row['books']) for row in rows], [('Shelf', 'ftp://192.0.2.1:21/', False)][:found])
+            tool.write_text('#!/bin/sh\nexec yes\n')
+            with self.assertRaisesRegex(ValueError, 'exceeds reader limit'):
+                worker.services()
+
     def fake_torrent(self, states, size=1000, files=1, free=10**12):
         """Runs torrent() with a stand-in for libtorrent and a clock of its own. Gives what it did."""
         import types
@@ -681,28 +696,6 @@ class MediaTest(unittest.TestCase):
                          ['Hunger: A Novel · EPUB (no images)', 'Hunger: A Novel · EPUB3', 'Hunger: A Novel · PDF'])
         row = self.job('acquire', worker.json.dumps(choices[2]))['rows'][0]
         self.assertEqual((row['title'], row['author']), ('Hunger: A Novel', 'Ann Berg'))
-        row = self.job('remote', worker.json.dumps(dict(url=url + 'Sult.txt')))['rows'][0]
-        self.assertEqual((row['title'], row['author']), ('Sult', ''))
-
-    def test_a_large_file_from_a_slow_server_is_waited_for(self):
-        import subprocess
-        from unittest import mock
-        with mock.patch.object(worker.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'', b'')) as run:
-            worker.remote(dict(url='https://x.org/a.mp3'), self.root, None)
-        args = run.call_args.args[0]
-        # Only a connection that stands still is given up.
-        self.assertNotIn('--max-time', args)
-        self.assertIn('--speed-time', args)
-        self.assertGreater(run.call_args.kwargs['timeout'], 3000)
-        self.assertIn('remote', worker.LONG_JOBS)
-
-    def test_a_failed_transfer_says_why_in_known_words(self):
-        url = self.serve(lambda path: (404, {}, b''))
-        def why(address):
-            return self.job('remote', worker.json.dumps(dict(url=address)))['error']
-        self.assertRegex(why(url + 'gone.epub'), '^HTTP Error 404: ')
-        self.assertEqual(why('http://127.0.0.1:1/a.epub'), 'Connection refused')
-        self.assertEqual(why('http://nowhere.invalid/a.epub'), 'Name or service not known')
 
     def test_a_feed_brings_its_picture_once(self):
         import json
@@ -1020,10 +1013,8 @@ class MediaTest(unittest.TestCase):
         with self.assertRaises(worker.HTTPError) as caught:
             worker.fetch(url + 'bad.txt', self.root / 'a.txt')
         caught.exception.close()
-        with self.assertRaises(ValueError):
-            worker.remote(dict(url=url + 'bad.txt'), self.root, self.root)
-        row = worker.remote(dict(url=url + 'good.txt'), self.root, self.root)[0]
-        self.assertEqual(Path(row['key']).read_text(), 'text')
+        worker.fetch(url + 'good.txt', self.root / 'b.txt')
+        self.assertEqual((self.root / 'b.txt').read_text(), 'text')
 
     def test_a_slow_job_cleans_up_and_says_so(self):
         import time

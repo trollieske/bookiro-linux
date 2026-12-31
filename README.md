@@ -48,7 +48,8 @@ Made for the mouse, touchpad, touchscreen and keyboard, and for every window fro
 
 - **Drop in a folder.** Bookiro lists what is there and never moves or changes your files.
 - **Missing titles and covers** are found online when you ask for it, and only certain matches are used.
-- **Pick up on another Linux machine.** Places, bookmarks and highlights sync through a folder you already share, for example with Syncthing.
+- **Pick up on another Linux machine.** Places, bookmarks and highlights sync through a folder you already share, for example with Syncthing, or one on your own server.
+- **Your server, one click away.** Browse folders on a NAS, an FTP server or a Windows share, and fetch a book or the whole folder. Follow a folder and new books come by themselves.
 - **More ways in:** public Calibre catalogs (OPDS), direct links and torrents.
 - **English, Norwegian and Danish.**
 
@@ -89,7 +90,9 @@ bookiro
 | Comics | libarchive |
 | DRM-free Kindle books | calibre |
 | Torrents | libtorrent-rasterbar with its Python bindings |
-| Direct links | curl |
+| Servers and direct links | curl |
+| Windows and NAS shares (SMB) | smbclient |
+| Keeping server passwords in the keyring | libsecret |
 | Finding servers on your network | avahi |
 
 Qt 6.10 or newer is recommended. From that version on, a podcast stream that goes silent is given up and opened again.
@@ -117,6 +120,7 @@ No Bookiro account and no analytics. Your library, places and notes are kept in 
 
 - **Podcasts** contact Apple for searches, and the show's own servers for feeds, pictures and episodes.
 - **Title and cover lookup** sends a title, creator or ISBN to Apple and Open Library, and to the National Library of Norway for Norwegian books. File paths are never sent.
+- **Your servers** are contacted when you browse them, and every half hour if you follow a folder there. Passwords are kept in the system keyring, or only until you quit.
 - **Torrents** show your IP address to peers. Only transfer what you have the rights to.
 
 Backups and sync folders are not encrypted. The [guide](docs/GUIDE.md#storage-and-network) has every detail.

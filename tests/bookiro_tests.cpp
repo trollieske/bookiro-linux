@@ -1,3 +1,8 @@
+#include <atomic>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <thread>
 #include <QAccessible>
 #include <QSignalSpy>
 #include <QDir>
@@ -611,6 +616,25 @@ private slots:
         hyprland->write("oaded>>\n");
         QTRY_COMPARE(theme.radius(), 10);
         QCOMPARE(lines(hypr.filePath("calls")), 3);
+    }
+
+    // A line that never ends is not kept. The connection is made anew.
+    void themeDropsAnEndlessEvent() {
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+        Theme theme(dir.path(), nullptr, command, events.fullServerName());
+        QTRY_VERIFY(events.hasPendingConnections());
+        auto *endless = events.nextPendingConnection();
+        endless->write(QByteArray(3 * 1024 * 1024, 'x'));
+        QTRY_COMPARE(endless->state(), QLocalSocket::UnconnectedState);
+        QTRY_VERIFY_WITH_TIMEOUT(events.hasPendingConnections(), 5000);
+        QTRY_COMPARE(theme.radius(), 4);
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":9}"));
+        events.nextPendingConnection()->write("configreloaded>>\n");
+        QTRY_COMPARE(theme.radius(), 9);
     }
 
     void themeReachesHyprlandOnceItListens() {
@@ -4214,6 +4238,8 @@ private:
         QHash<QString, QString> moved;
         QStringList asked;
         QString url;
+        // Only who says this in the Authorization header is let in.
+        QByteArray login;
         Web() {
             server.listen(QHostAddress::LocalHost);
             url = QString("http://127.0.0.1:%1").arg(server.serverPort());
@@ -4226,7 +4252,9 @@ private:
                     socket->readAll();
                     const QString path = QString::fromUtf8(head.split(' ').value(1));
                     asked << path;
-                    if (moved.contains(path))
+                    if (!login.isEmpty() && !head.contains(login))
+                        socket->write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n");
+                    else if (moved.contains(path))
                         socket->write("HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: " + moved[path].toUtf8() + "\r\n\r\n");
                     else if (pages.contains(path))
                         socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + QByteArray::number(pages[path].size()) + "\r\n\r\n" + pages[path]);
@@ -4743,7 +4771,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
         web.pages["/file"] = epub.readAll();
         web.pages["/opds"] = R"(<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Nye bøker</title><link href="new" type="application/atom+xml;profile=opds-catalog"/></entry></feed>)";
         web.pages["/new"] = R"(<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Snow &amp; ice</title><author><name>Ada Berg</name></author><link rel="http://opds-spec.org/acquisition/open-access" href="/file" type="application/epub+zip"/></entry></feed>)";
-        web.pages["/En%20bok.txt"] = "A text from a server.";
+        web.pages["/En%20bok.txt?key=1"] = "A text from a server.";
 
         Stage app;
         QVERIFY(app.ready());
@@ -4799,9 +4827,10 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
         QCOMPARE(row["author"].toString(), QString("Ada Berg"));
         QVERIFY(row["key"].toString().startsWith(home.path()));
         QTRY_VERIFY(app.backend.property("working").toStringList().isEmpty());
-        QVERIFY(ask(3, web.url + "/En%20bok.txt"));
+        QVERIFY(ask(0, web.url + "/En%20bok.txt?key=1"));
         QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 2, 10000);
         QCOMPARE(app.backend.library()[0].toMap()["title"].toString(), QString("En bok"));
+        QTRY_VERIFY(app.window->findChild<QObject *>("serverDesk")->property("now").isNull());
         // What was fetched can be read.
         auto *shelf = item(shown->contentItem(), "shelf");
         QTest::keyClick(shown, Qt::Key_1, Qt::ControlModifier);
@@ -5347,7 +5376,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
     }
     void largeTransfersAreNotCutOff() {
         FakeWorker worker("time.sleep(30)\n");
-        for (const QString op : {"remote", "acquire", "offline"}) {
+        for (const QString op : {"acquire", "offline"}) {
             Backend backend;
             backend.run(op, "{}");
             QVERIFY(backend.findChild<QTimer *>()->interval() >= 3600000);
@@ -6191,6 +6220,248 @@ private slots:
         QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
     }
 
+    // From an address to a book in the library, and on to a folder that is followed.
+    void aServerIsBrowsed_data() {
+        QTest::addColumn<QString>("view");
+        for (const auto *view : {"wide", "narrow", "compact"}) QTest::newRow(view) << view;
+    }
+    void aServerIsBrowsed() {
+        QFETCH(QString, view);
+        Web web;
+        web.pages["/"] = "<a href='../'>up</a><a href='Lyd/'>Lyd/</a><a href='Sult.txt'>Sult.txt</a><a href='notes.xyz'>notes.xyz</a><a href='http://elsewhere.example/a.epub'>a</a>";
+        web.pages["/Sult.txt"] = "Det var i den tid";
+        web.pages["/Lyd/"] = "<a href='/'>up</a><a href='Del%201%20%23.txt'>Del 1 #.txt</a><a href='Del%202.txt'>Del 2.txt</a>";
+        web.pages["/Lyd/Del%201%20%23.txt"] = "En";
+        web.pages["/Lyd/Del%202.txt"] = "To";
+        QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/Bookiro/Servers").removeRecursively();
+        Stage app;
+        QVERIFY(app.ready());
+        app.window->setProperty("lookOnline", false);
+        auto *desk = app.window->findChild<QObject *>("serverDesk");
+        desk->setProperty("servers", QVariantList());
+        auto *shown = arranged(app, view);
+        QVERIFY(shown);
+        const auto shoot = [&](const char *name) {
+            if (const auto to = qEnvironmentVariable("BOOKIRO_SHOTS"); !to.isEmpty()) shown->grabWindow().save(to + "/" + view + "-" + name + ".png");
+        };
+        const auto within = [&](const char *name) { return item(shown->contentItem(), name); };
+        const auto rows = [&] { return within("serverFolder")->property("count").toInt(); };
+        const auto servers = [&] { return QJsonDocument::fromJson(app.backend.get("servers", "[]").toByteArray()).array(); };
+        QMetaObject::invokeMethod(app.window, "browseServer", Q_ARG(QVariant, ""));
+        QTRY_VERIFY(within("serverAddress") && within("serverAddress")->hasActiveFocus());
+        QTest::qWait(300);
+        shoot("form");
+        // The address alone is enough.
+        for (const QChar c : web.url + "/") QTest::keyClick(shown, c.toLatin1());
+        QTest::keyClick(shown, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(rows(), 2, 15000);
+        QTRY_VERIFY(within("serverFolder")->hasActiveFocus());
+        QTest::qWait(200);
+        shoot("folder");
+        QCOMPARE(servers().size(), 1);
+        // Down to the book, and Enter fetches it. The folder stays in sight.
+        QTest::keyClick(shown, Qt::Key_Down);
+        QTest::keyClick(shown, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 1, 15000);
+        QCOMPARE(app.backend.library().first().toMap()["title"].toString(), QString("Sult"));
+        QCOMPARE(app.backend.library().first().toMap()["author"].toString(), QString());
+        QTRY_VERIFY(desk->property("now").isNull());
+        QTest::qWait(900);
+        shoot("fetched");
+        // Into the folder, all of it, and back up to where one was.
+        QTest::keyClick(shown, Qt::Key_Up);
+        QTest::keyClick(shown, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(rows() == 2 && web.asked.contains("/Lyd/") && within("serverGet")->isVisible(), 15000);
+        QTest::qWait(300);
+        press(within("serverGet"));
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 3, 15000);
+        QCOMPARE(app.backend.library().first().toMap()["author"].toString(), QString("Lyd"));
+        QTRY_VERIFY(desk->property("now").isNull());
+        QTRY_VERIFY_WITH_TIMEOUT(!within("serverGet")->isVisible(), 5000);
+        // Followed from now on. What comes later is fetched, and only that.
+        QTest::qWait(300);
+        press(within("serverFollow"));
+        QTRY_VERIFY_WITH_TIMEOUT(within("followNew") && within("followNew")->isVisible(), 15000);
+        QTest::qWait(200);
+        shoot("survey");
+        press(within("followNew"));
+        QTRY_COMPARE_WITH_TIMEOUT(servers().at(0).toObject().value("follow").toArray().size(), 1, 15000);
+        web.pages["/Lyd/"] += "<a href='Del%203.txt'>Del 3.txt</a>";
+        web.pages["/Lyd/Del%203.txt"] = "Tre";
+        web.asked.clear();
+        QMetaObject::invokeMethod(desk, "look", Q_ARG(QVariant, true));
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 4, 15000);
+        QTRY_VERIFY(!desk->property("looking").toBool());
+        QVERIFY(!web.asked.contains("/Lyd/Del%202.txt"));
+        within("serverFolder")->forceActiveFocus();
+        QTest::keyClick(shown, Qt::Key_Backspace);
+        QTRY_COMPARE_WITH_TIMEOUT(within("serverFolder")->property("currentIndex").toInt(), 0, 15000);
+        QTRY_COMPARE(rows(), 2);
+        // Space selects, and Escape lets go of it. Then it goes up, to the servers, and out.
+        QTest::keyClick(shown, Qt::Key_Space);
+        QTRY_VERIFY(saying(shown->contentItem(), "Get 1 selected"));
+        QTest::keyClick(shown, Qt::Key_Escape);
+        QTRY_VERIFY(!saying(shown->contentItem(), "Get 1 selected"));
+        QTest::keyClick(shown, Qt::Key_Escape);
+        QTRY_VERIFY(within("serverList")->isVisible());
+        QTest::qWait(200);
+        // The keys reach what the button on the row offers, and all is there again after it.
+        QTest::keyClick(shown, Qt::Key_Right);
+        QTRY_VERIFY(saying(shown->contentItem(), "Remove this server"));
+        QTest::qWait(300);
+        shoot("menu");
+        QTest::keyClick(shown, Qt::Key_Escape);
+        QTest::qWait(500);
+        QVERIFY(within("addServer")->isVisible());
+        QTRY_VERIFY(within("serverList")->hasActiveFocus());
+        shoot("servers");
+        QTest::keyClick(shown, Qt::Key_Escape);
+        auto *sheet = app.window->findChild<QObject *>("serverSheet");
+        QTRY_VERIFY(!sheet->property("visible").toBool());
+        // No password, and nothing else that should not be there, is written down.
+        QVERIFY(!app.backend.get("servers", "").toString().contains("secret"));
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+        desk->setProperty("servers", QVariantList());
+        app.backend.save("servers", "[]");
+    }
+
+    // A server that wants a password gets it, and nobody else does.
+    void aServerAsksForAPassword_data() { aServerIsBrowsed_data(); }
+    void aServerAsksForAPassword() {
+        QFETCH(QString, view);
+        Web web;
+        web.login = "Basic " + QByteArray("ole:hemmelig").toBase64();
+        web.pages["/"] = "<a href='Sult.txt'>Sult.txt</a>";
+        web.pages["/Sult.txt"] = "Det var i den tid";
+        Stage app;
+        QVERIFY(app.ready());
+        auto *desk = app.window->findChild<QObject *>("serverDesk");
+        desk->setProperty("servers", QVariantList());
+        auto *shown = arranged(app, view);
+        QVERIFY(shown);
+        const auto within = [&](const char *name) { return item(shown->contentItem(), name); };
+        const auto shoot = [&](const char *name) {
+            if (const auto to = qEnvironmentVariable("BOOKIRO_SHOTS"); !to.isEmpty()) shown->grabWindow().save(to + "/" + view + "-" + name + ".png");
+        };
+        const auto type = [&](const QString &text) {
+            for (const QChar c : text) QTest::keyClick(shown, c.toLatin1());
+            QTest::keyClick(shown, Qt::Key_Return);
+        };
+        QMetaObject::invokeMethod(app.window, "browseServer", Q_ARG(QVariant, ""));
+        QTRY_VERIFY(within("serverAddress") && within("serverAddress")->hasActiveFocus());
+        type(web.url);
+        // Nothing is lost on the way: the name is asked for, and then the word that was wrong.
+        QTRY_VERIFY_WITH_TIMEOUT(within("serverUser")->hasActiveFocus(), 15000);
+        QCOMPARE(within("serverRefused")->property("text").toString(), QString());
+        type("ole");
+        QTRY_VERIFY_WITH_TIMEOUT(within("serverSecret")->hasActiveFocus() && !within("serverRefused")->property("text").toString().isEmpty(), 15000);
+        QTest::qWait(1500);
+        shoot("wrong");
+        type("hemmelig");
+        QTRY_COMPARE_WITH_TIMEOUT(within("serverFolder")->property("count").toInt(), 1, 15000);
+        QCOMPARE(within("serverSecret")->property("text").toString(), QString());
+        const auto kept = app.backend.get("servers", "").toString();
+        QVERIFY(kept.contains("ole"));
+        QVERIFY(!kept.contains("hemmelig"));
+        // It is still known for the next folder and the next book.
+        within("serverFolder")->forceActiveFocus();
+        QTest::keyClick(shown, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 1, 15000);
+        // What only the reader can decide is asked in words, and no is no.
+        auto *hall = within("serverFolder");
+        while (hall && !hall->property("question").isValid()) hall = hall->parentItem();
+        QVERIFY(hall);
+        QTRY_VERIFY(desk->property("now").isNull());
+        QTest::qWait(600);
+        hall->setProperty("question", QVariantMap{{"ask", "key"}, {"detail", "bXSqhtCq06zGzu1Vh0EmhuWrmyiBWt7xc9dr865pvro="}, {"server", QVariantMap{{"url", web.url}}}});
+        QTRY_VERIFY(within("serverTrust")->isVisible());
+        QTest::qWait(200);
+        shoot("key");
+        QTest::keyClick(shown, Qt::Key_Escape);
+        QTRY_VERIFY(!within("serverTrust")->isVisible());
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+        desk->setProperty("servers", QVariantList());
+        app.backend.save("servers", "[]");
+    }
+
+    // The time and size of an answer are limited as a whole, both while Bookiro runs and as it ends.
+    // What is late, endless or cut short is no answer, even if the part that came makes sense.
+    void thePanelTakesOnlyWholeAnswers_data() {
+        QTest::addColumn<QString>("how");
+        for (const auto *how : {"whole", "drips", "floods", "hangs"}) QTest::newRow(how) << how;
+    }
+    void thePanelTakesOnlyWholeAnswers() {
+        QFETCH(QString, how);
+        Stage app;
+        QVERIFY(app.ready());
+        auto *placer = app.window->findChild<Panel *>("placer");
+        auto *panel = app.window->findChild<QQuickWindow *>("pocket");
+        placer->setProperty("places", QVariantMap());
+        Hyprland desk;
+        desk.panel = panel;
+        placer->setProperty("socket", desk.fullServerName());
+        QTest::keyClick(app.window, Qt::Key_M, Qt::ControlModifier);
+        QTRY_VERIFY(panel->isVisible());
+        QTest::qWait(400);
+        const auto before = placer->place();
+        // Where it is now, told by one that answers from a thread of its own, as the app waits for it at the end.
+        desk.at.translate(-100, 40);
+        const auto answer = desk.answer("[[BATCH]]j/monitors");
+        const auto path = app.dir.filePath("other");
+        std::atomic<bool> stop = false;
+        std::atomic<qint64> sent = 0;
+        const int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        qstrncpy(address.sun_path, path.toLocal8Bit(), sizeof address.sun_path);
+        QVERIFY(!::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof address) && !::listen(listener, 8));
+        std::thread other([&] {
+            while (!stop) {
+                pollfd ready{listener, POLLIN, 0};
+                if (::poll(&ready, 1, 20) < 1) continue;
+                const int socket = ::accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                pollfd asked{socket, POLLIN, 0};
+                ::poll(&asked, 1, 200);
+                char request[4096];
+                (void)!::read(socket, request, sizeof request);
+                const auto tell = [&](const QByteArray &text) {
+                    const auto count = ::send(socket, text.constData(), text.size(), MSG_NOSIGNAL);
+                    if (count > 0) sent += count;
+                    return count > 0 || errno == EAGAIN;
+                };
+                tell(answer);
+                const QByteArray more(how == "floods" ? 65536 : 1, ' ');
+                // Three seconds stand for ever.
+                for (QDeadlineTimer end(3000); how != "whole" && !stop && !end.hasExpired();) {
+                    if (how != "hangs" && !tell(more)) break;
+                    if (how == "hangs" && ::recv(socket, request, 1, 0) == 0) break;
+                    QThread::msleep(how == "floods" ? 1 : 50);
+                }
+                ::close(socket);
+            }
+        });
+        const auto end = qScopeGuard([&] { stop = true; other.join(); ::close(listener); });
+        placer->setProperty("socket", path);
+
+        // While it runs.
+        placer->front(false);
+        QTest::qWait(700);
+        QCOMPARE(placer->place() != before, how == "whole");
+        QVERIFY(sent < 6 * 1024 * 1024);
+
+        // As it ends.
+        placer->setProperty("places", QVariantMap());
+        sent = 0;
+        QElapsedTimer clock;
+        clock.start();
+        QEvent quit(QEvent::Quit);
+        qApp->notify(qApp, &quit);
+        QVERIFY2(clock.elapsed() < 1000, qPrintable(QString::number(clock.elapsed())));
+        QVERIFY(!panel->isVisible());
+        QCOMPARE(placer->place() != before, how == "whole");
+        QVERIFY(sent < 6 * 1024 * 1024);
+    }
+
     // A titlebar has a button that closes the window. What is playing goes on.
     void closingThePanelHidesIt() {
         Stage app;
@@ -6535,7 +6806,7 @@ private:
     static const QStringList &places() {
         static const QStringList all{"home", "books grid", "books list", "audio grid", "audio list", "podcasts", "search", "nothing found", "all done", "settings", "transfers", "note", "bar", "playing", "playing marks",
             "read scroll", "read book", "read comic", "contents", "bookmarks", "type", "type comic", "full page",
-            "help", "link 0", "link 1", "link 2", "link 3", "link 4", "choices", "services", "finder", "consent", "torrents", "jobs", "jobs paused", "restore", "details", "lookup",
+            "help", "link 0", "link 1", "link 2", "choices", "server form", "servers", "server folder", "finder", "consent", "torrents", "jobs", "jobs paused", "restore", "details", "lookup",
             "menu book", "menu episode", "menu add", "menu speed", "menu sleep", "sort",
             "welcome 0", "welcome 1", "welcome 2", "welcome 3", "welcome 4", "welcome 5"};
         return all;
@@ -6687,10 +6958,28 @@ private:
             for (const auto &each : controls(app)) if (each.kind == "list") each.item->setProperty("currentIndex", place.right(1).toInt());
             return settled();
         }
-        if (place == "choices" || place == "services") {
+        if (place.startsWith("server")) {
+            const QVariantMap nas{{"id", "1"}, {"name", "NAS"}, {"url", "ftp://nas/"}, {"user", "ole"}, {"mode", "tls"}, {"follow", QVariantList{"ftp://nas/new/"}}};
+            w->findChild<QObject *>("serverDesk")->setProperty("servers", place == "server form" ? QVariantList() : QVariantList{nas});
+            run(app, "browseServer", "");
+            if (!QTest::qWaitFor([&] { return item(window->contentItem(), "serverFolder"); }, 4000)) return false;
+            QObject *hall = item(window->contentItem(), "serverFolder");
+            while (hall && !hall->property("question").isValid()) hall = static_cast<QQuickItem *>(hall)->parentItem();
+            if (!hall) return false;
+            // The last place may have left a menu open.
+            hall->setProperty("picked", QVariantMap());
+            hall->setProperty("busy", false);
+            hall->setProperty("searching", false);
+            hall->setProperty("server", nas);
+            hall->setProperty("url", "ftp://nas/books/");
+            hall->setProperty("entries", QVariantList{QVariantMap{{"name", "Sound"}, {"url", "ftp://nas/books/Sound/"}, {"folder", true}, {"size", -1}, {"time", 0}},
+                                                      QVariantMap{{"name", "Book.epub"}, {"url", "ftp://nas/books/Book.epub"}, {"folder", false}, {"size", 5000}, {"time", 1798700000000.0}, {"state", "new"}}});
+            hall->setProperty("view", place == "servers" ? "servers" : place == "server form" ? "form" : "folder");
+            return settled();
+        }
+        if (place == "choices") {
             write(worker.dir.filePath("discover.json"), "{\"choices\":[{\"title\":\"Pod A\",\"link\":\"https://a\"},{\"title\":\"Pod B\",\"link\":\"https://b\"}]}");
-            write(worker.dir.filePath("services.json"), "{\"choices\":[{\"title\":\"NAS\",\"link\":\"smb://nas\"}]}");
-            app.backend.run(place == "choices" ? "discover" : "services", "x", 0);
+            app.backend.run("discover", "x", 0);
             return QTest::qWaitFor([&] { return front(window) != window->contentItem(); }, 4000) && settled();
         }
         if (place == "consent") { titled(app, "Start BitTorrent?")->setProperty("src", "magnet:?xt=urn:btih:0123456789"); return dialog("Start BitTorrent?") && settled(); }
@@ -6760,6 +7049,25 @@ private:
     struct Purpose { const char *place, *control, *effect, *why; };
     static const QList<Purpose> &purposes() {
         static const QList<Purpose> all{
+            // Servers
+            {"server form", "tap in Sheet.*", "-", "what lies behind the fields"},
+            {"server folder", "tap in serverFolder", "-", "the mark of a check box, which is pressed as a whole"},
+            {"server.*", "tap Menu", "-", "the menu itself"},
+            {"server.*", "button Close", "shut", ""},
+            {"server.*", "button Refresh", "asks browse", ""},
+            {"server folder", "button (Back|NAS)", "asks browse", ""},
+            {"server form", "button Connect", "-", "there is no address yet"},
+            {"server form", "check .*", "changes", ""},
+            {"servers", "(row|button) NAS.*", "asks browse", ""},
+            {"servers", "button More", "sees Remove this server", ""},
+            {"servers", "button Add a server", "sees Connect", ""},
+            {"servers", "button Look for new books now", "asks follow", ""},
+            {"server folder", "button Change the order", "changes", ""},
+            {"server folder", "(row|button) Sound.*", "asks browse", ""},
+            {"server folder", "(row|button) Book.epub.*", "asks grab", ""},
+            {"server folder", "button Get.*", "asks grab", ""},
+            {"server folder", "button New books here come by themselves", "asks survey", ""},
+            {"server folder", "check Select .*", "sees Get 1 selected", ""},
             {".*", "tap (in (ApplicationWindow|stage)|Dialog|Sheet.*|Choices.*|Welcome|(QQuick)?Popup)", "-", "the ground of a window, sheet or menu, which only keeps presses from what is under it"},
             {".*", "area ((head|book|player|side|top)Handle|edge.*)", "-", "moves or resizes the panel; thePanelGoesWhereItIsPut drags them"},
             {".*", "button More", "sees Mark as finished|sees Mark as not finished", ""},
@@ -6776,7 +7084,7 @@ private:
             {"contents", "row in side#1", "on", ""},
             {"bookmarks", "row in side", "back", ""},
             {"playing.*", "list Chapters", "sheet First", ""},
-            {"link 2", "list .*", "sheet Find LAN services", ""},
+            {"link 2", "list .*", "sheet Search Apple Podcasts", ""},
             {"welcome 1", "button Mark", "-", "the page that is shown"},
             {"welcome 0", "button Read", "-", "the page that is shown"},
             {"welcome 1", "button Page color 1", "changes", ""},
@@ -6821,7 +7129,10 @@ private:
             {"transfers", "area in (ApplicationWindow|stage)|button Read on", "book Novel", ""},
             {".*", "area in (ApplicationWindow|stage)|button Listen on", "plays *", ""},
             {".*", "button Read on", "book *", ""},
-            {".*", "button FTP / SMB", "sheet Username", ""},
+            {"server folder", "line Change address or password", "sees Connect", ""},
+            {"server folder", "line (Stop following its folders|Remove this server)", "-", "the menu closes over what it did"},
+            {".*", "button Servers", "sheet Add a server", ""},
+            {"settings", "button Sync through a server", "sheet Add a server", ""},
             {".*", "button BitTorrent", "sheet Paste magnet link", ""},
             {".*", "button Sources", "sheet Subscribe or download", ""},
             {".*", "button Folder", "file", ""},
@@ -6938,7 +7249,6 @@ private:
             {"details", "field Title", "-", "it has the keyboard from the start"},
             {".*", "field .*", "focus", ""},
             {"choices", "row .*#[01]", "shut & asks feed", ""},
-            {"services", "row .*", "sheet Username", ""},
             {".*", "button Open torrent file", "shut & file", ""},
             {".*", "button Paste magnet link", "sheet Subscribe or download", ""},
             {".*", "check Change only the cover", "checked", ""},
@@ -6954,7 +7264,7 @@ private:
             {".*", "line Stop following Show", "shelf 7", ""},
             {"menu add", "line (Add files|Folder)", "file", ""},
             {"menu add", "line Podcast, feed or link", "sheet Subscribe or download", ""},
-            {"menu add", "line FTP / SMB", "sheet Username", ""},
+            {"menu add", "line Browse a server", "sheet Add a server|sheet Servers|sheet NAS", ""},
             {"menu add", "line BitTorrent", "sheet Paste magnet link", ""},
             {"menu add", "line Transfers", "sheet No queued torrents", ""},
             // The introduction
@@ -7357,7 +7667,7 @@ private slots:
                 if (view == "compact" && effect == "compact=true") effect = "compact=false";
                 if (effect == "-" || !QRegularExpression(only.section(" | ", 1)).match(key).hasMatch()) continue;
                 const bool look = how == "look", typed = !look && how != "mouse" && how != "touch";
-                if (typed && (key.startsWith("slider") || key.startsWith("area") || key.startsWith("tap") || key.startsWith("text") || key.startsWith("field") || key == "button More")) continue; // the menu key does what More does
+                if (typed && (key.startsWith("slider") || key.startsWith("area") || key.startsWith("tap") || key.startsWith("text") || key.startsWith("field") || key == "button More" || key == "button Get all in this folder")) continue; // the menu key does what More does
                 if (!look) {
                     app.warnings.clear();
                     for (auto *each : app.window->findChildren<QObject *>()) if (chooser(each)) QMetaObject::invokeMethod(each, "close");
@@ -7371,6 +7681,8 @@ private slots:
                 QPointer<QQuickItem> it = one.item;
                 auto *cards = item(shownIn(app)->contentItem(), "shelf");
                 if (how == "space" && cards && cards->isAncestorOf(it)) continue; // the space bar plays there, Enter opens
+                auto *folder = item(front(shownIn(app)), "serverFolder");
+                if (typed && folder && folder->isAncestorOf(it) && (how == "space") != key.startsWith("check")) continue; // Space selects there, Enter opens
                 const auto was = one.middle();
                 reveal(it);
                 if (!look || one.middle() != was) QTest::qWait(20);

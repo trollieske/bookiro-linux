@@ -29,6 +29,11 @@ void stopWorker(QProcess *process) {
     QTimer::singleShot(1500, process, [process] { signalWorker(process, SIGKILL); });
 }
 
+// These are about a server, whose password the job holds, so no one is told what it was. servers.py does them.
+const QStringList serverJobs{"browse", "survey", "grab", "follow", "forget"};
+// They take as long as they need, and only standing still ends them.
+const QStringList tireless{"lookups", "torrent", "survey", "grab", "follow"};
+
 } // namespace
 
 Backend::Backend(QObject *parent)
@@ -136,7 +141,7 @@ int Backend::merge(const QString &op, QVariantList incoming) {
             continue;
         }
         const auto old = rows[*place].toMap();
-        const bool guessed = op == "scan" && row["title"] == QFileInfo(row["key"].toString()).completeBaseName();
+        const bool guessed = (op == "scan" || serverJobs.contains(op)) && row["title"] == QFileInfo(row["key"].toString()).completeBaseName();
         if (old["edited"].toBool() || guessed) {
             for (const char *field : {"title", "author", "edited"})
                 if (old.contains(field)) row[field] = old[field];
@@ -201,6 +206,14 @@ void Backend::bring(const QStringList &paths) {
     else if (!paths.isEmpty()) run("scan", QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(paths)).toJson(QJsonDocument::Compact)));
 }
 
+void Backend::stop(const QString &op) {
+    for (auto *process : findChildren<QProcess *>()) {
+        if (process->property("op") != op) continue;
+        process->setProperty("cancel", true);
+        stopWorker(process);
+    }
+}
+
 void Backend::stopTransfer() {
     if (transfer) {
         transfer->setProperty("cancel", true);
@@ -229,6 +242,9 @@ void Backend::run(QString op, QString src, int page) {
         }
         transfer = process;
     }
+    if (op == "browse") stop(op);  // Only the last folder is waited for.
+    const bool onServer = serverJobs.contains(op);
+    const auto told = onServer || op == "sync" ? QString{} : src;
     if (op == "read") {
         if (reader) {
             reader->setProperty("cancel", true);
@@ -237,14 +253,14 @@ void Backend::run(QString op, QString src, int page) {
         reader = process;
     }
     connect(process, &QProcess::readyReadStandardOutput, this, [=] {
-        // Looking up a library and a torrent take hours, so only standing still ends them.
-        if (auto *limit = process->findChild<QTimer *>("limit"); limit && (op == "lookups" || op == "torrent")) limit->start();
+        // These take hours, so only standing still ends them.
+        if (auto *limit = process->findChild<QTimer *>("limit"); limit && tireless.contains(op)) limit->start();
         while (process->canReadLine()) {
             auto line = process->readLine();
             if (process->property("cancel").toBool()) continue;
             auto data = QJsonDocument::fromJson(line).object().toVariantMap();
             if (data.isEmpty() || data.contains("error")) {
-                emit failed(data.value("error", tr("Invalid media response")).toString(), op, src);
+                emit failed(data.value("error", tr("Invalid media response")).toString(), op, told);
                 continue;
             }
             if (data.contains("rows")) {
@@ -261,7 +277,7 @@ void Backend::run(QString op, QString src, int page) {
                 }
                 data["added"] = merge(op, incoming);
             }
-            emit result(op, op == "remote" ? QString{} : src, data);
+            emit result(op, told, data);
         }
     });
     connect(process, &QProcess::errorOccurred, this, [=](QProcess::ProcessError error) {
@@ -269,7 +285,7 @@ void Backend::run(QString op, QString src, int page) {
             if (process == transfer) { transfer = nullptr; emit transferEnded(); }
             if (process == reader) reader = nullptr;
             if (queued) { --importing; nextImport(); }
-            emit failed(process->errorString(), op, src);
+            emit failed(process->errorString(), op, told);
             settle(op);
             process->deleteLater();
         }
@@ -279,11 +295,11 @@ void Backend::run(QString op, QString src, int page) {
         if (queued) { --importing; nextImport(); }
         if (process == transfer) { transfer = nullptr; emit transferEnded(); }
         if (process == reader) reader = nullptr;
-        if (code && !process->property("cancel").toBool()) emit failed(tr("Media job failed"), op, src);
+        if (code && !process->property("cancel").toBool()) emit failed(tr("Media job failed"), op, told);
         settle(op);
         process->deleteLater();
     });
-    if (!QStringList{"read", "sync", "chapters", "torrent"}.contains(op)) {
+    if (!QStringList{"read", "sync", "chapters", "torrent", "services", "browse", "survey", "follow", "forget"}.contains(op)) {
         working.append(op);
         emit workingChanged();
     }
@@ -293,7 +309,13 @@ void Backend::run(QString op, QString src, int page) {
         {"cache",QStandardPaths::writableLocation(QStandardPaths::CacheLocation)},
         {"downloads",QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)+"/Bookiro"}};
     process->setProgram("python3");
-    process->setArguments({"-I", "-c", QString::fromUtf8(script.readAll())});
+    QStringList arguments{"-I", "-c", QString::fromUtf8(script.readAll())};
+    if (onServer || op == "sync") {
+        QFile more(":/servers.py");
+        if (!more.open(QIODevice::ReadOnly)) qFatal("Worker missing");
+        arguments << QString::fromUtf8(more.readAll());
+    }
+    process->setArguments(arguments);
     process->setProperty("job", QJsonDocument(job).toJson());
     process->setProperty("op", op);
     process->setChildProcessModifier([] {
@@ -318,7 +340,7 @@ void Backend::launch(QProcess *process) {
     process->closeWriteChannel();
     const auto op = process->property("op").toString();
     // Copying or reading a large library takes its time. Everything else is quick or stuck.
-    const bool slow = QStringList{"scan", "backup", "restore", "offline", "acquire", "remote"}.contains(op);
+    const bool slow = QStringList{"scan", "backup", "restore", "offline", "acquire"}.contains(op);
     const auto end = [process](int after) {
         auto *limit = new QTimer(process);
         limit->setSingleShot(true);
@@ -326,7 +348,7 @@ void Backend::launch(QProcess *process) {
         limit->start(after);
         return limit;
     };
-    end(slow ? 3600000 : op == "lookups" || op == "torrent" ? patience : 150000)->setObjectName("limit");
+    end(slow ? 3600000 : tireless.contains(op) ? patience : 150000)->setObjectName("limit");
     // The worker ends a torrent after a day. This is for one that doesn't.
     if (op == "torrent") end(25 * 3600000);
 }

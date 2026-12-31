@@ -60,6 +60,10 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, 
     m_roundingTimeout.setSingleShot(true);
     m_roundingTimeout.setInterval(500);
     connect(&m_roundingTimeout, &QTimer::timeout, &m_roundingProcess, &QProcess::kill);
+    // The answer is a line or two.
+    connect(&m_roundingProcess, &QProcess::readyReadStandardOutput, this, [this] {
+        if (m_roundingProcess.bytesAvailable() > 65536) m_roundingProcess.kill();
+    });
     connect(&m_roundingProcess, &QProcess::errorOccurred, this, [this] { m_roundingTimeout.stop(); });
     connect(&m_roundingProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         m_roundingTimeout.stop();
@@ -86,7 +90,13 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, 
         while (m_events.canReadLine())
             if (m_events.readLine().startsWith("configreloaded>>"))
                 refreshRounding();
+        // An event is one line. What fills the buffer without ending is something else.
+        if (m_events.bytesAvailable() >= m_events.readBufferSize()) {
+            m_events.abort();
+            m_reconnect.start();
+        }
     });
+    m_events.setReadBufferSize(1024 * 1024);
     // Asked again on every connection, since a reload may have come between.
     connect(&m_events, &QLocalSocket::connected, this, [this] {
         m_reconnect.setInterval(1000);

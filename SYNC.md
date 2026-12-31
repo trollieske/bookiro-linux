@@ -1,12 +1,12 @@
 # Bookiro sync format, version 1
 
-Reading and listening positions, bookmarks and highlights travel through a folder the user already shares between devices, for example with Syncthing, a mounted cloud folder or a network share. Bookiro opens no network connection for this. The folder must be moved between devices by something else.
+Reading and listening positions, bookmarks and highlights travel through a folder the user already shares between devices, for example with Syncthing, a mounted cloud folder or a network share. The folder must be moved between devices by something else, or lie on a server that Bookiro reaches itself over FTP, FTPS, SFTP, SMB or WebDAV. Then Bookiro keeps a copy, fetches the other devices' files into it, merges there and sends back only its own file, and only when it changed.
 
 Linux implements this format. **The Android app does not yet.** The Android notes below come from reading [main at 7d18853](https://github.com/trollieske/bookiro/tree/7d18853fb3c8412d8a56fbf2c320fe93ef463b8c) and have not been tested on a phone.
 
 ## Files
 
-Each device writes only `bookiro-sync-<device>.json` and reads all files matching `bookiro-sync-*.json`. No file has two writers. Conflict copies are ordinary input. Files are replaced atomically and only when something changed. Unreadable files and unknown versions are skipped and left alone, except that a device rewrites its own file. At most 200 files are read.
+Each device writes only `bookiro-sync-<device>.json` and reads all files matching `bookiro-sync-*.json`. No file has two writers. Conflict copies are ordinary input. Files are replaced atomically and only when something changed. On a server, a device's file is overwritten in place, so another device may meet half a file. It skips that one and reads it the next time. Unreadable files and unknown versions are skipped and left alone, except that a device rewrites its own file. At most 200 files are read.
 
 ```json
 {"format": "bookiro.sync", "version": 1, "device": "a1b2c3d4",

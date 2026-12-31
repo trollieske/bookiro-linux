@@ -251,7 +251,7 @@ ApplicationWindow {
             return looking ? qsTr("Looking up %1 of %2").arg(looking.found).arg(looking.total) : qsTr("Searching…");
         if (op === "lookup")
             return qsTr("Searching…");
-        return ["offline", "acquire", "remote"].includes(op) ? qsTr("Downloading…") : qsTr("One moment…");
+        return ["offline", "acquire", "grab"].includes(op) ? qsTr("Downloading…") : qsTr("One moment…");
     }
     // The speed is a habit, so it lasts.
     property real pace: Math.max(0.5, Math.min(3, Number(backend.get("pace", 1)) || 1))
@@ -944,11 +944,17 @@ ApplicationWindow {
                     out.marks[id] = { updated: gone[id], deleted: true };
             return out;
         });
-        backend.run("sync", JSON.stringify({ folder: syncFolder, device: syncDevice(), rows: rows }), 0);
+        const server = syncFolder.includes("://") ? depot.holding(syncFolder) : null;
+        if (syncFolder.includes("://") && !server) {
+            syncStarted = 0;
+            syncStatus = qsTr("The server is no longer here. Choose where to sync again");
+            return;
+        }
+        backend.run("sync", JSON.stringify({ folder: syncFolder, server: server ? depot.given(server) : undefined, device: syncDevice(), rows: rows }), 0);
     }
     function applySync(data) {
         syncStarted = 0;
-        syncStatus = data.problem || qsTr("Last synced %1").arg(Qt.formatTime(new Date(), "HH:mm"));
+        syncStatus = data.problem ? Reasons.explain(data.problem) : qsTr("Last synced %1").arg(Qt.formatTime(new Date(), "HH:mm"));
         remember();
         for (let change of data.synced) {
             const row = backend.library.find(r => r.key === change.key);
@@ -1719,6 +1725,14 @@ ApplicationWindow {
             passOn();
         }
         function onFailed(reason, op, src) {
+            if (op === "services") {
+                servers.item?.heard([]);
+                return;
+            }
+            if (["browse", "survey", "grab", "follow", "forget"].includes(op)) {
+                depot.failed(op, reason);
+                return;
+            }
             const show = op === "feed" ? shows.find(entry => entry.feed === src) : null;
             notify((show ? show.title + ": " : "") + Reasons.explain(reason));
             if (op === "torrent" && !tired.includes(src)) {
@@ -1757,6 +1771,14 @@ ApplicationWindow {
                 lookUpAll(true);
         }
         function onResult(op, src, data) {
+            if (data.id !== undefined) {
+                depot.told(op, data);
+                return;
+            }
+            if (data.nearby) {
+                servers.item?.heard(data.nearby);
+                return;
+            }
             if (op === "lookups") {
                 if (data.total)
                     looking = data;
@@ -2009,7 +2031,7 @@ ApplicationWindow {
                 rowSpacing: 9
                 columnSpacing: 22
                 Repeater {
-                    model: ["Ctrl+M", qsTr("Compact reader"), "Ctrl+Alt+← → ↑ ↓", qsTr("Move the panel, Shift resizes it"), "Ctrl+Alt+Home", qsTr("Put the panel back"), "Ctrl+H", qsTr("Home"), "Ctrl+P", qsTr("Now playing"), "Ctrl+O", qsTr("Add files"), "Ctrl+Shift+O", qsTr("Folder"), "Ctrl+L", qsTr("Sources"), "Ctrl+1 / 2 / 3", qsTr("Books") + " · " + qsTr("Audiobooks") + " · " + qsTr("Podcasts"), "Ctrl+F", qsTr("Search"), "Ctrl+G", qsTr("List") + " / " + qsTr("Grid"), "Delete", qsTr("Remove from library"), "Ctrl+Z", qsTr("Undo"), "Ctrl+D", qsTr("Bookmark or highlight"), "Ctrl+T / Ctrl+B", qsTr("Contents") + " · " + qsTr("Bookmarks"), "Ctrl+E", qsTr("Text and colors"), "←  →", qsTr("Previous or next page"), "Ctrl+Space", qsTr("Play or pause"), "Ctrl+J", qsTr("Extend the sleep timer"), "F11", qsTr("Full screen"), "Ctrl+Q", qsTr("Quit")]
+                    model: ["Ctrl+M", qsTr("Compact reader"), "Ctrl+Alt+← → ↑ ↓", qsTr("Move the panel, Shift resizes it"), "Ctrl+Alt+Home", qsTr("Put the panel back"), "Ctrl+H", qsTr("Home"), "Ctrl+P", qsTr("Now playing"), "Ctrl+O", qsTr("Add files"), "Ctrl+Shift+O", qsTr("Folder"), "Ctrl+L", qsTr("Sources"), "Ctrl+Shift+L", qsTr("Servers"), "Ctrl+1 / 2 / 3", qsTr("Books") + " · " + qsTr("Audiobooks") + " · " + qsTr("Podcasts"), "Ctrl+F", qsTr("Search"), "Ctrl+G", qsTr("List") + " / " + qsTr("Grid"), "Delete", qsTr("Remove from library"), "Ctrl+Z", qsTr("Undo"), "Ctrl+D", qsTr("Bookmark or highlight"), "Ctrl+T / Ctrl+B", qsTr("Contents") + " · " + qsTr("Bookmarks"), "Ctrl+E", qsTr("Text and colors"), "←  →", qsTr("Previous or next page"), "Ctrl+Space", qsTr("Play or pause"), "Ctrl+J", qsTr("Extend the sleep timer"), "F11", qsTr("Full screen"), "Ctrl+Q", qsTr("Quit")]
                     Caption {
                         required property string modelData
                         required property int index
@@ -2126,53 +2148,28 @@ ApplicationWindow {
         width: Math.min(520, stage.width - 40)
         title: qsTr("Subscribe or download")
         standardButtons: Dialog.Ok | Dialog.Cancel
-        onRejected: secret.clear()
         onOpened: address.forceActiveFocus()
         contentItem: ColumnLayout {
             spacing: 14
             ComboBox {
                 id: method
                 Layout.fillWidth: true
-                model: [qsTr("RSS, Atom or magnet link"), qsTr("Search Apple Podcasts"), "Calibre · OPDS", "FTP / FTPS / SFTP / SMB / WebDAV", qsTr("Find LAN services")]
+                model: [qsTr("RSS, Atom or magnet link"), qsTr("Search Apple Podcasts"), "Calibre · OPDS"]
             }
             TextField {
                 id: address
-                visible: method.currentIndex !== 4
                 Layout.fillWidth: true
                 placeholderText: method.currentIndex === 1 ? qsTr("Podcast name") : method.currentIndex === 2 ? "http://server:8080/opds" : "https://…"
                 onAccepted: link.accept()
             }
-            TextField {
-                id: user
-                visible: method.currentIndex === 3
-                Layout.fillWidth: true
-                placeholderText: qsTr("Username (optional)")
-            }
-            TextField {
-                id: secret
-                visible: method.currentIndex === 3
-                Layout.fillWidth: true
-                echoMode: TextInput.Password
-                placeholderText: qsTr("Password for this transfer")
-            }
-            Caption {
-                visible: method.currentIndex === 3
-                Layout.fillWidth: true
-                text: qsTr("Enter the full URL of a book or audio file.")
-            }
         }
         onAccepted: {
             let s = address.text.trim();
-            if (method.currentIndex === 4)
-                backend.run("services", "lan", 0);
-            else if (method.currentIndex === 3) {
-                backend.run("remote", JSON.stringify({
-                    url: s,
-                    user: user.text,
-                    secret: secret.text
-                }), 0);
-                secret.clear();
-            } else if (/^magnet:/i.test(s) || method.currentIndex === 0 || (method.currentIndex === 1 && /^https?:\/\//i.test(s)))
+            if (/^(ftps?|sftp|smb|davs?|webdavs?):/i.test(s))
+                browseServer(s);
+            else if (method.currentIndex !== 2 && depot.isFile(s))
+                depot.grabLink(s);
+            else if (/^magnet:/i.test(s) || method.currentIndex === 0 || (method.currentIndex === 1 && /^https?:\/\//i.test(s)))
                 // The search by name also takes the address of a feed.
                 followLink(s);
             else
@@ -2180,6 +2177,55 @@ ApplicationWindow {
             address.clear();
         }
     }
+    ServerDesk {
+        id: depot
+        objectName: "serverDesk"
+        app: win
+    }
+    function reason(text) {
+        return Reasons.explain(text);
+    }
+    // Books that came from a server get the same care as others.
+    function arrived(count) {
+        if (count && lookOnline)
+            lookUpAll(true);
+    }
+    function openCatalog(url) {
+        backend.run("catalog", url, 0);
+    }
+    function browseServer(url) {
+        serverSheet.choosing = null;
+        serverSheet.open();
+        if (url)
+            servers.item.start(url);
+    }
+    // Made when it is first opened, and kept, so that it is where it was left.
+    Sheet {
+        id: serverSheet
+        objectName: "serverSheet"
+        property var choosing: null
+        parent: stage
+        modal: true
+        anchors.centerIn: parent
+        padding: narrow ? 8 : 18
+        width: Math.min(820, stage.width - (narrow ? 12 : 48))
+        height: Math.min(760, stage.height - (narrow ? 12 : 48))
+        onAboutToShow: servers.active = true
+        onOpened: servers.item.arrived()
+        contentItem: Loader {
+            id: servers
+            active: false
+            focus: true
+            sourceComponent: Servers {
+                app: win
+                desk: win.serverDesk
+                choosing: serverSheet.choosing
+                focus: true
+                onCloseRequested: serverSheet.close()
+            }
+        }
+    }
+    readonly property var serverDesk: depot
     Sheet {
         id: choices
         parent: stage
@@ -2189,7 +2235,7 @@ ApplicationWindow {
         height: Math.min(600, stage.height - 40)
         property var entries: []
         property string mode: ""
-        title: mode === "services" ? qsTr("Find LAN services") : mode === "discover" ? qsTr("Select a podcast to subscribe") : "Calibre · OPDS"
+        title: mode === "discover" ? qsTr("Select a podcast to subscribe") : "Calibre · OPDS"
         contentItem: ListView {
             clip: true
             model: choices.entries
@@ -2205,12 +2251,6 @@ ApplicationWindow {
                 }
                 onClicked: {
                     choices.close();
-                    if (choices.mode === "services") {
-                        method.currentIndex = 3;
-                        address.text = modelData.link;
-                        link.open();
-                        return;
-                    }
                     backend.run(choices.mode === "discover" ? "feed" : modelData.ext ? "acquire" : "catalog", modelData.ext ? JSON.stringify(modelData) : modelData.link, 0);
                 }
             }
@@ -3271,11 +3311,9 @@ ApplicationWindow {
                 }
             }
             MenuChoice {
-                text: "FTP / SMB"
-                onTriggered: {
-                    method.currentIndex = 3;
-                    link.open();
-                }
+                objectName: "addServers"
+                text: qsTr("Browse a server")
+                onTriggered: browseServer("")
             }
             MenuChoice { text: "BitTorrent"; onTriggered: torrentMenu.open() }
             MenuSeparator {}
@@ -3420,8 +3458,20 @@ ApplicationWindow {
             Setting {
                 text: syncFolder ? qsTr("Sync folder") : qsTr("Sync with another device…")
                 about: qsTr("Positions, bookmarks and highlights, through a folder you choose")
-                value: syncFolder.split("/").pop()
+                value: {
+                    const server = syncFolder.includes("://") ? depot.holding(syncFolder) : null;
+                    return server ? server.name : syncFolder.split("/").pop();
+                }
                 onClicked: syncPicker.open()
+            }
+            Setting {
+                objectName: "syncServer"
+                text: qsTr("Sync through a server")
+                about: qsTr("The same, in a folder on your FTP server, NAS or cloud. Passages you highlight are stored there as plain text")
+                onClicked: {
+                    serverSheet.choosing = url => shareWith(url);
+                    serverSheet.open();
+                }
             }
             Setting {
                 visible: !!syncFolder
@@ -3543,6 +3593,11 @@ ApplicationWindow {
             context: Qt.WindowShortcut
             sequence: "Ctrl+L"
             onActivated: link.open()
+        }
+        Shortcut {
+            context: Qt.WindowShortcut
+            sequence: "Ctrl+Shift+L"
+            onActivated: browseServer("")
         }
         Shortcut {
             context: Qt.WindowShortcut
@@ -3823,6 +3878,14 @@ ApplicationWindow {
                             enabled: false
                             glyph: "󰔟"
                             text: busy
+                        }
+                        SideItem {
+                            objectName: "sideServer"
+                            visible: !!depot.now
+                            glyph: "\u{F048B}"
+                            text: depot.now?.count > 1 ? qsTr("%1 of %2").arg(depot.now.number).arg(depot.now.count) : qsTr("Servers")
+                            trailing: depot.now?.total ? Math.floor(100 * depot.now.bytes / depot.now.total) + "%" : ""
+                            onClicked: browseServer("")
                         }
                         SideItem {
                             visible: pending.length > 0
@@ -4228,7 +4291,7 @@ ApplicationWindow {
                                 columnSpacing: 10
                                 rowSpacing: 9
                                 Repeater {
-                                    model: ["FTP / SMB", "BitTorrent", qsTr("Add files"), qsTr("Sources"), qsTr("Folder"), qsTr("Transfers")]
+                                    model: [qsTr("Servers"), "BitTorrent", qsTr("Add files"), qsTr("Sources"), qsTr("Folder"), qsTr("Transfers")]
                                     Tile {
                                         required property int index
                                         required property string modelData
@@ -4245,8 +4308,10 @@ ApplicationWindow {
                                                 jobs.open();
                                             else if (index === 1)
                                                 torrentMenu.open();
+                                            else if (index === 0)
+                                                browseServer("");
                                             else {
-                                                method.currentIndex = index === 0 ? 3 : 0;
+                                                method.currentIndex = 0;
                                                 link.open();
                                             }
                                         }

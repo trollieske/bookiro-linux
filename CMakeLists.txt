@@ -102,6 +102,7 @@ install(FILES share/bookiro.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applica
 install(FILES share/bookiro.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/512x512/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/bookiro)
 add_test(NAME media_worker COMMAND python3 -B ${CMAKE_SOURCE_DIR}/tests/test_worker.py)
+add_test(NAME servers COMMAND python3 -B ${CMAKE_SOURCE_DIR}/tests/test_servers.py)
 
 # Draws the interface on the real graphics chip without a window. See tests/gpu/run.
 option(BOOKIRO_GPU "Build the off-screen graphics harness" OFF)
