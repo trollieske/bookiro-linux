@@ -9,7 +9,6 @@
   "Home": "Hjem",
   "Add files": "Tilføj filer",
   "Folder": "Mappe",
-  "Sources": "Kilder",
   "Books": "Bøger",
   "Audiobooks": "Lydbøger",
   "Podcasts": "Podcasts",
@@ -23,9 +22,6 @@
   "Import Bookiro backup?": "Importer Bookiro-sikkerhedskopi?",
   "Import trusted media into Downloads/Bookiro. Matching podcast positions will be replaced.": "Importer betroede filer i Downloads/Bookiro. Positioner i matchende podcasts erstattes.",
   "Save library to a new ZIP file": "Gem bibliotek i en ny ZIP-fil",
-  "Subscribe or download": "Abonner eller hent",
-  "RSS, Atom or magnet link": "RSS, Atom eller magnetlink",
-  "Search Apple Podcasts": "Søg i Apple Podcasts",
   "Podcast name": "Podcastnavn",
   "Username (optional)": "Brugernavn (valgfrit)",
   "Select a podcast to subscribe": "Vælg en podcast at abonnere på",
@@ -35,10 +31,6 @@
   "Start BitTorrent?": "Start BitTorrent?",
   "Peers can see your IP address. Files upload while downloading. Save to Downloads/Bookiro and import on completion?": "Andre deltagere kan se din IP-adresse. Filer deles under download. Gem i Downloads/Bookiro og importer ved afslutning?",
   "Settings": "Indstillinger",
-  "Open torrent file": "Åbn torrentfil",
-  "Paste magnet link": "Indsæt magnetlink",
-  "Transfers": "Overførsler",
-  "No queued torrents": "Ingen torrents i kø",
   "Pause": "Pause",
   "Resume": "Genoptag",
   "Refresh": "Opdater",
@@ -50,7 +42,6 @@
   "Bring your library to Bookiro": "Saml dit bibliotek i Bookiro",
   "Drop books, audio or a Calibre folder here": "Slip bøger, lyd eller en Calibre-mappe her",
   "Your media": "Dit indhold",
-  "Sources and tools": "Kilder og værktøjer",
   "Back up library…": "Sikkerhedskopiér bibliotek…",
   "Import backup…": "Importer sikkerhedskopi…",
   "Search library  ·  Ctrl+F": "Søg i biblioteket  ·  Ctrl+F",
@@ -83,7 +74,6 @@
   "Off": "Fra",
   "Play": "Afspil",
   "Read": "Læs",
-  "Podcast, feed or link": "Podcast, RSS eller link",
   "Listen on": "Lyt videre",
   "Read on": "Læs videre",
   "Also in progress": "Også i gang",
@@ -345,7 +335,6 @@
   "Looking through the folder…  %1": "Ser mappen igennem…  %1",
   "Only what comes from now on": "Kun det, der kommer fremover",
   "Get all of it too": "Hent også alt det andet",
-  "Stop": "Stop",
   "Use this folder": "Brug denne mappe",
   "Following this folder": "Følger denne mappe",
   "Follow this folder": "Følg denne mappe",
@@ -372,10 +361,6 @@
   "This folder holds too much. Choose one inside it": "Denne mappe indeholder for meget. Vælg en mappe inde i den",
   "The name of this file can't be used": "Navnet på denne fil kan ikke bruges",
   "Clear": "Ryd",
-  "%n files could not be fetched": {
-    "one": "%n fil kunne ikke hentes",
-    "other": "%n filer kunne ikke hentes"
-  },
   "%n new from your servers": {
     "one": "%n ny fra dine servere",
     "other": "%n nye fra dine servere"
@@ -395,5 +380,55 @@
   "Get %n here": {
     "one": "Hent %n her",
     "other": "Hent %n her"
-  }
+  },
+  "The download failed": "Downloaden mislykkedes",
+  "Waiting": "I kø",
+  "Downloading, %1 %": "Henter, %1 %",
+  "Add a link": "Tilføj et link",
+  "Downloads": "Downloads",
+  "Find a podcast": "Find en podcast",
+  "Open a book catalog": "Åbn et bogkatalog",
+  "Link": "Link",
+  "Book catalog": "Bogkatalog",
+  "Paste the address of a feed, a magnet, a book or audio file on the web, or a server such as ftp://nas.local": "Indsæt adressen på et feed, et magnetlink, en bog eller lydfil på nettet eller en server som ftp://nas.local",
+  "Searches Apple Podcasts. The address of a feed works too": "Søger i Apple Podcasts. Adressen på et feed virker også",
+  "The address of a Calibre library or another OPDS catalog": "Adressen på et Calibre-bibliotek eller et andet OPDS-katalog",
+  "Paused": "Sat på pause",
+  "%n left": {
+    "one": "%n tilbage",
+    "other": "%n tilbage"
+  },
+  "The server doesn't answer. Trying again soon": "Serveren svarer ikke. Prøver igen snart",
+  "Cancel the download": "Annuller download",
+  "Files": "Filer",
+  "Books, audio, a torrent or a backup": "Bøger, lyd, torrent eller sikkerhedskopi",
+  "With all that is in it": "Med alt, hvad der er i den",
+  "Server": "Server",
+  "FTP, NAS, Windows share or WebDAV": "FTP, NAS, Windows-deling eller WebDAV",
+  "Search by name": "Søg efter navn",
+  "A feed, a magnet or a book on the web": "Et feed, et magnetlink eller en bog på nettet",
+  "%n downloads failed": {
+    "one": "%n download mislykkedes",
+    "other": "%n downloads mislykkedes"
+  },
+  "%n downloaded": {
+    "one": "%n hentet",
+    "other": "%n hentet"
+  },
+  "Try again": "Prøv igen",
+  "Show": "Vis",
+  "Resume the downloads": "Genoptag downloads",
+  "Pause the downloads": "Sæt downloads på pause",
+  "Get this first": "Hent denne først",
+  "Don't select": "Fjern markeringen",
+  "Select": "Markér",
+  "%n files": {
+    "one": "%n fil",
+    "other": "%n filer"
+  },
+  "Starting…": "Starter…",
+  "Remove from the list": "Fjern fra listen",
+  "Try all again": "Prøv alle igen",
+  "Clear finished": "Ryd færdige",
+  "Nothing is being downloaded. Choose several books at once if you like. They are fetched side by side, and you can go on reading meanwhile.": "Intet hentes lige nu. Vælg gerne flere bøger på én gang. De hentes side om side, og du kan læse videre imens."
 }

@@ -9,7 +9,6 @@
   "Home": "Home",
   "Add files": "Add files",
   "Folder": "Folder",
-  "Sources": "Sources",
   "Books": "Books",
   "Audiobooks": "Audiobooks",
   "Podcasts": "Podcasts",
@@ -23,9 +22,6 @@
   "Import Bookiro backup?": "Import Bookiro backup?",
   "Import trusted media into Downloads/Bookiro. Matching podcast positions will be replaced.": "Import trusted media into Downloads/Bookiro. Matching podcast positions will be replaced.",
   "Save library to a new ZIP file": "Save library to a new ZIP file",
-  "Subscribe or download": "Subscribe or download",
-  "RSS, Atom or magnet link": "RSS, Atom or magnet link",
-  "Search Apple Podcasts": "Search Apple Podcasts",
   "Podcast name": "Podcast name",
   "Username (optional)": "Username (optional)",
   "Select a podcast to subscribe": "Select a podcast to subscribe",
@@ -35,10 +31,6 @@
   "Start BitTorrent?": "Start BitTorrent?",
   "Peers can see your IP address. Files upload while downloading. Save to Downloads/Bookiro and import on completion?": "Peers can see your IP address. Files upload while downloading. Save to Downloads/Bookiro and import on completion?",
   "Settings": "Settings",
-  "Open torrent file": "Open torrent file",
-  "Paste magnet link": "Paste magnet link",
-  "Transfers": "Transfers",
-  "No queued torrents": "No queued torrents",
   "Pause": "Pause",
   "Resume": "Resume",
   "Refresh": "Refresh",
@@ -50,7 +42,6 @@
   "Bring your library to Bookiro": "Bring your library to Bookiro",
   "Drop books, audio or a Calibre folder here": "Drop books, audio or a Calibre folder here",
   "Your media": "Your media",
-  "Sources and tools": "Sources and tools",
   "Back up library…": "Back up library…",
   "Import backup…": "Import backup…",
   "Search library  ·  Ctrl+F": "Search library  ·  Ctrl+F",
@@ -83,7 +74,6 @@
   "Off": "Off",
   "Play": "Play",
   "Read": "Read",
-  "Podcast, feed or link": "Podcast, feed or link",
   "Listen on": "Listen on",
   "Read on": "Read on",
   "Also in progress": "Also in progress",
@@ -345,7 +335,6 @@
   "Looking through the folder…  %1": "Looking through the folder…  %1",
   "Only what comes from now on": "Only what comes from now on",
   "Get all of it too": "Get all of it too",
-  "Stop": "Stop",
   "Use this folder": "Use this folder",
   "Following this folder": "Following this folder",
   "Follow this folder": "Follow this folder",
@@ -372,10 +361,6 @@
   "This folder holds too much. Choose one inside it": "This folder holds too much. Choose one inside it",
   "The name of this file can't be used": "The name of this file can't be used",
   "Clear": "Clear",
-  "%n files could not be fetched": {
-    "one": "%n file could not be fetched",
-    "other": "%n files could not be fetched"
-  },
   "%n new from your servers": {
     "one": "%n new from your servers",
     "other": "%n new from your servers"
@@ -395,5 +380,55 @@
   "Get %n here": {
     "one": "Get %n here",
     "other": "Get %n here"
-  }
+  },
+  "The download failed": "The download failed",
+  "Waiting": "Waiting",
+  "Downloading, %1 %": "Downloading, %1 %",
+  "Add a link": "Add a link",
+  "Downloads": "Downloads",
+  "Find a podcast": "Find a podcast",
+  "Open a book catalog": "Open a book catalog",
+  "Link": "Link",
+  "Book catalog": "Book catalog",
+  "Paste the address of a feed, a magnet, a book or audio file on the web, or a server such as ftp://nas.local": "Paste the address of a feed, a magnet, a book or audio file on the web, or a server such as ftp://nas.local",
+  "Searches Apple Podcasts. The address of a feed works too": "Searches Apple Podcasts. The address of a feed works too",
+  "The address of a Calibre library or another OPDS catalog": "The address of a Calibre library or another OPDS catalog",
+  "Paused": "Paused",
+  "%n left": {
+    "one": "%n left",
+    "other": "%n left"
+  },
+  "The server doesn't answer. Trying again soon": "The server doesn't answer. Trying again soon",
+  "Cancel the download": "Cancel the download",
+  "Files": "Files",
+  "Books, audio, a torrent or a backup": "Books, audio, a torrent or a backup",
+  "With all that is in it": "With all that is in it",
+  "Server": "Server",
+  "FTP, NAS, Windows share or WebDAV": "FTP, NAS, Windows share or WebDAV",
+  "Search by name": "Search by name",
+  "A feed, a magnet or a book on the web": "A feed, a magnet or a book on the web",
+  "%n downloads failed": {
+    "one": "%n download failed",
+    "other": "%n downloads failed"
+  },
+  "%n downloaded": {
+    "one": "%n downloaded",
+    "other": "%n downloaded"
+  },
+  "Try again": "Try again",
+  "Show": "Show",
+  "Resume the downloads": "Resume the downloads",
+  "Pause the downloads": "Pause the downloads",
+  "Get this first": "Get this first",
+  "Don't select": "Don't select",
+  "Select": "Select",
+  "%n files": {
+    "one": "%n file",
+    "other": "%n files"
+  },
+  "Starting…": "Starting…",
+  "Remove from the list": "Remove from the list",
+  "Try all again": "Try all again",
+  "Clear finished": "Clear finished",
+  "Nothing is being downloaded. Choose several books at once if you like. They are fetched side by side, and you can go on reading meanwhile.": "Nothing is being downloaded. Choose several books at once if you like. They are fetched side by side, and you can go on reading meanwhile."
 }

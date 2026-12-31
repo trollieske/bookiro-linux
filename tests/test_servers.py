@@ -274,9 +274,15 @@ class ServerTest(unittest.TestCase):
                 url = self.serve(dav)
                 said = self.job('browse', url, home)[-1]
                 self.assertEqual([(row['name'], row.get('state')) for row in said['entries']], [('Lyd', None), ('Sult #1.txt', 'new')])
-                self.assertEqual(self.job('survey', url, home, folder=url)[-1]['surveyed'], 3)
-                got = self.job('grab', url, home, entries=said['entries'], server=said['server'])
-                self.assertEqual(got[-1], dict(id=self.last, finished=True, failed=[], missed=0))
+                self.assertEqual(self.job('survey', url, home, folder=url)[-1]['files'], [])
+                there = self.job('survey', url, home, folder=url, files=True)[-1]
+                self.assertEqual((there['surveyed'], len(there['files'])), (3, 3))
+                got = self.job('grab', url, home, entries=there['files'], server=said['server'])
+                self.assertEqual(got[-1], dict(id=self.last, finished=True))
+                # Each file is told about for itself, also what the cover beside it is not.
+                ended = [data for data in got if 'ended' in data]
+                self.assertEqual([data['ended'] for data in ended], [row['url'] for row in there['files']])
+                self.assertTrue(all(Path(data['key']).is_file() for data in ended))
                 self.assertEqual(self.files(home), ['Lyd/Hamsun/Del 10.mp3', 'Lyd/Hamsun/Del 2.mp3', 'Lyd/Hamsun/cover.jpg', 'Sult #1.txt'])
                 self.assertEqual(sorted(self.books(got)), ['Del 10', 'Del 2', 'Sult #1'])
                 again = self.job('browse', url, home, server=said['server'])[-1]
@@ -297,7 +303,14 @@ class ServerTest(unittest.TestCase):
         said = self.job('browse', url)[-1]
         self.http.cut = True
         got = self.job('grab', url, entries=said['entries'], server=said['server'])
-        self.assertEqual(got[-1]['failed'], [])
+        self.assertTrue(got[-1]['finished'])
+        self.assertTrue(any(data.get('bytes', 0) >= 50000 for data in got))
+        # Also when the list doesn't tell how large it is.
+        lone = [dict(said['entries'][0], size=-1)]
+        next((self.root / 'home/dl/Servers').rglob('a.txt')).unlink()
+        self.http.cut = True
+        sizes = {data['size'] for data in self.job('grab', url, entries=lone, server=said['server']) if 'bytes' in data}
+        self.assertLessEqual(sizes, {-1, 100000})
         self.assertIn(('GET', '/a.txt', 'bytes=50000-'), self.http.asked)
         file = next((self.root / 'home/dl/Servers').rglob('a.txt'))
         self.assertEqual(file.read_text(), 'x' * 100000)
@@ -310,17 +323,46 @@ class ServerTest(unittest.TestCase):
         said = self.job('browse', url)[-1]
         (self.there / 'a.txt').unlink()
         got = self.job('grab', url, entries=said['entries'], server=said['server'])
-        self.assertEqual((got[-1]['failed'], self.files()), (['a.txt'], ['b.txt']))
+        ended = {data['ended'].rpartition('/')[2]: data for data in got if 'ended' in data}
+        self.assertEqual((ended['a.txt']['key'], self.files()), ('', ['b.txt']))
+        self.assertRegex(ended['a.txt']['why'], '^HTTP Error 404')
+        self.assertTrue(ended['b.txt']['key'] and got[-1]['finished'])
+
+    def test_two_jobs_fetch_into_one_folder(self):
+        names = [f'Lyd/{n}.txt' for n in range(12)]
+        for name in names:
+            self.put(name, name * 2000)
+        self.put('Lyd/cover.jpg')
+        url = self.serve()
+        files = self.job('survey', url, folder=url, files=True)[-1]['files']
+        server = self.job('browse', url)[-1]['server']
+        said = [None, None]
+        # The last number is shared, so each asks for itself.
+        def fetch(at):
+            said[at] = self.job('grab', url, entries=files[at::2], server=server)
+        with unittest.mock.patch.object(self, 'assertTrue'):
+            both = [threading.Thread(target=fetch, args=(at,)) for at in (0, 1)]
+            for one in both: one.start()
+            for one in both: one.join()
+        self.assertEqual([one[-1].get('finished') for one in said], [True, True])
+        self.assertEqual(self.files(), sorted(names + ['Lyd/cover.jpg']))
+        # What each of them learned is there after the other.
+        again = self.job('browse', url, server=server, folder=url + 'Lyd/')[-1]['entries']
+        self.assertEqual({row['state'] for row in again}, {'here'})
+        self.assertFalse(list((self.root / 'home').rglob('.partial')))
 
     def test_a_followed_folder(self):
         self.put('Lyd/old.txt')
         url = self.serve()
         server = self.job('browse', url)[-1]['server']
         def look(**more):
-            return self.job('follow', url, server=server, folders=[url + 'Lyd/'], **more)
+            said = self.job('follow', url, server=server, folders=[url + 'Lyd/'], **more)
+            if not said[-1]['files']:
+                return said
+            return self.job('grab', url, server=server, entries=said[-1]['files'])
         # What is there already was not asked for.
         look(mark=True)
-        self.assertEqual(look()[-1], dict(id=self.last, checked=True, fresh=0, failed=[], missed=0))
+        self.assertEqual(look()[-1], dict(id=self.last, checked=True, files=[], missed=0))
         self.put('Lyd/new.txt')
         self.assertEqual(self.books(look()), ['new'])
         self.assertEqual(self.files(), ['Lyd/new.txt'])

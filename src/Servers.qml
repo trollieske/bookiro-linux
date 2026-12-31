@@ -43,7 +43,30 @@ Item {
         return newest ? rows.slice().sort((a, b) => b.time - a.time) : rows;
     }
     readonly property var books: entries.filter(row => !row.folder)
-    readonly property var missing: books.filter(row => row.state !== "here")
+    readonly property var missing: books.filter(row => !["here", "wait", "run"].includes(stateOf(row)))
+    // When this list was made. What was fetched later is known by the desk.
+    property double listed: 0
+    property int surveyJob: 0
+    // here, changed, look, wait, run, fail or nothing
+    function stateOf(row) {
+        const mark = desk.markOf(row.url);
+        if (!mark || mark.state === "done")
+            return mark && mark.at > listed ? "here" : row.state || "";
+        return mark.state;
+    }
+    function aboutOf(row) {
+        const mark = desk.markOf(row.url), state = stateOf(row);
+        const much = row.folder ? (mark?.count ? qsTr("%1 of %2").arg(mark.done).arg(mark.count) : "") : size(row.size);
+        if (state === "run")
+            return [mark.share > 0 ? qsTr("Downloading, %1 %").arg(Math.floor(mark.share * 100)) : qsTr("Downloading…"), much];
+        if (state === "wait")
+            return [desk.paused ? qsTr("Paused") : desk.resting ? qsTr("The server doesn't answer. Trying again soon") : qsTr("Waiting"), much];
+        if (state === "look")
+            return [qsTr("Looking through the folder…  %1").arg("").trim()];
+        if (state === "fail")
+            return [mark.why || qsTr("The download failed")];
+        return [much, row.time ? new Date(row.time).toLocaleDateString(Qt.locale(), Locale.ShortFormat) : "", state === "here" ? qsTr("In the library") : state === "changed" ? qsTr("Newer on the server") : ""];
+    }
     function nameOf(part) {
         try {
             return decodeURIComponent(part);
@@ -96,8 +119,6 @@ Item {
     }
     function browse(where) {
         const mine = ++turn;
-        // Only the last one asked for is answered, so nothing may come after this.
-        quiet.stop();
         // Its own lines go, but the way there stays in sight.
         busy = true;
         trouble = "";
@@ -154,6 +175,7 @@ Item {
                 server = known;
                 url = data.url;
                 other = data.other;
+                listed = Date.now();
                 entries = data.entries;
                 view = "folder";
                 secret.clear();
@@ -215,24 +237,22 @@ Item {
             return;
         if (row.folder)
             browse(row.url);
-        else if (row.state === "here") {
-            const book = backend.library.find(other => other.key === row.key);
+        else if (stateOf(row) === "here") {
+            const key = desk.markOf(row.url)?.key || row.key;
+            const book = backend.library.find(other => other.key === key);
             if (book) {
                 closeRequested();
                 app.openItem(book);
             } else
                 desk.grab(server, [row]);
         } else
+            // What is on its way already stays where it is.
             desk.grab(server, [row]);
-    }
-    function refresh() {
-        if (view === "folder" && !busy && !question && !chosen)
-            quiet.restart();
     }
     function tellSize() {
         survey = {};
         const mine = turn;
-        desk.run("survey", server, { url: url }, data => {
+        surveyJob = desk.run("survey", server, { url: url }, data => {
             if (mine !== turn || !survey)
                 return;
             if (data.trouble || data.ask) {
@@ -250,28 +270,6 @@ Item {
             if (!why && !all)
                 app.notify(qsTr("New books in this folder will come by themselves"));
         });
-    }
-    // The marks are put right without the list going blank.
-    Timer {
-        id: quiet
-        interval: 300
-        onTriggered: {
-            if (hall.busy || hall.question || hall.chosen || hall.view !== "folder")
-                return;
-            const mine = hall.turn, where = hall.url;
-            hall.desk.run("browse", hall.server, { url: where }, data => {
-                if (mine === hall.turn && data.entries && where === hall.url && !hall.chosen) {
-                    const at = list.contentY, index = list.currentIndex;
-                    hall.entries = data.entries;
-                    list.currentIndex = index;
-                    list.contentY = at;
-                }
-            });
-        }
-    }
-    Connections {
-        target: hall.desk
-        function onFetched() { hall.refresh(); }
     }
     Keys.onEscapePressed: event => {
         if (chosen)
@@ -312,7 +310,7 @@ Item {
         hoverEnabled: true
         opacity: enabled ? 1 : 0.4
         Accessible.name: tip || text
-        ToolTip.visible: !!tip && hovered && !hall.app.touched
+        ToolTip.visible: !!tip && visible && hovered && !hall.app.touched
         ToolTip.delay: 500
         ToolTip.text: tip
         Keys.onReturnPressed: click()
@@ -353,6 +351,13 @@ Item {
         property string about: ""
         property bool alert: false
         default property alias more: tail.data
+        signal asked(point place)
+        TapHandler {
+            acceptedButtons: Qt.RightButton
+            // A finger has no buttons, and would always ask.
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus
+            onTapped: eventPoint => row.asked(eventPoint.position)
+        }
         implicitHeight: 60
         hoverEnabled: true
         // The list has the keyboard, also after a click.
@@ -483,6 +488,7 @@ Item {
                     shelf.currentIndex = index;
                     hall.enter(modelData, "");
                 }
+                onAsked: choices()
                 function choices() {
                     const menu = serverMenu.createObject(dots, { server: known.modelData });
                     menu.closed.connect(() => menu.destroy());
@@ -506,7 +512,7 @@ Item {
         }
         Press {
             visible: hall.view === "servers" && hall.desk.follows
-            enabled: !hall.desk.looking && !hall.desk.now
+            enabled: !hall.desk.looking
             glyph: "\u{F04E6}"
             text: hall.desk.looking ? qsTr("Looking for new books…") : qsTr("Look for new books now")
             onClicked: hall.desk.look(true)
@@ -664,12 +670,13 @@ Item {
                 required property var modelData
                 required property int index
                 readonly property bool sound: !modelData.folder && ["mp3", "m4b", "m4a", "aac", "opus", "flac", "ogg", "wav"].includes(modelData.name.split(".").pop().toLowerCase())
-                readonly property bool waits: hall.desk.now?.name === modelData.name && hall.desk.now?.server.id === hall.server?.id
+                readonly property string stage: hall.stateOf(modelData)
+                readonly property bool coming: ["look", "wait", "run"].includes(stage)
+                alert: stage === "fail" || stage === "run"
                 width: ListView.view.width - 10
                 glyph: modelData.folder ? "\u{F024B}" : hall.app.glyphs[sound ? 1 : 0]
                 text: modelData.name
-                about: [modelData.folder ? "" : hall.size(modelData.size), modelData.time ? new Date(modelData.time).toLocaleDateString(Qt.locale(), Locale.ShortFormat) : "",
-                    modelData.state === "here" ? qsTr("In the library") : modelData.state === "changed" ? qsTr("Newer on the server") : ""].filter(Boolean).join("  ·  ")
+                about: hall.aboutOf(modelData).filter(Boolean).join("  ·  ")
                 onClicked: {
                     list.currentIndex = index;
                     list.forceActiveFocus();
@@ -678,20 +685,38 @@ Item {
                 onPressAndHold: hall.toggle(modelData)
                 // The current row gets the keys first, and as a button it would open.
                 Keys.onSpacePressed: hall.toggle(modelData)
-                BusyIndicator {
-                    visible: thing.waits
-                    running: visible
-                    implicitWidth: 40
-                    implicitHeight: 40
+                Keys.onMenuPressed: choices(Qt.point(60, height / 2))
+                onAsked: place => choices(place)
+                Keys.onDeletePressed: if (coming) hall.desk.dropFile(modelData.url)
+                function choices(place) {
+                    list.currentIndex = index;
+                    const menu = rowMenu.createObject(thing, { row: modelData, stage: stage });
+                    menu.closed.connect(() => menu.destroy());
+                    menu.popup(thing, place.x, place.y);
+                }
+                Rectangle {
+                    parent: thing.background
+                    visible: thing.stage === "run"
+                    anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 48; rightMargin: 8 }
+                    height: 3
+                    radius: 1.5
+                    color: hall.app.line
+                    Rectangle {
+                        height: 3
+                        radius: 1.5
+                        color: hall.app.lime
+                        width: parent.width * (hall.desk.markOf(thing.modelData.url)?.share || 0)
+                    }
                 }
                 // Enter and Space on the row do the same as these.
                 Press {
                     focusPolicy: Qt.NoFocus
-                    visible: !thing.waits && !hall.choosing && !hall.chosen
-                    readonly property bool here: thing.modelData.state === "here"
-                    glyph: here ? "\u{F012C}" : "\u{F01DA}"
-                    tip: here ? qsTr("Open") : thing.modelData.folder ? qsTr("Get all in this folder") : qsTr("Get")
-                    onClicked: here ? hall.use(thing.modelData) : hall.desk.grab(hall.server, [thing.modelData])
+                    objectName: "serverRowGet"
+                    visible: thing.coming || !hall.choosing && !hall.chosen
+                    readonly property bool here: thing.stage === "here"
+                    glyph: thing.coming ? "\u{F0156}" : here ? "\u{F012C}" : thing.stage === "fail" ? "\u{F0450}" : "\u{F01DA}"
+                    tip: thing.coming ? qsTr("Cancel the download") : here ? qsTr("Open") : thing.stage === "fail" ? qsTr("Try again") : thing.modelData.folder ? qsTr("Get all in this folder") : qsTr("Get")
+                    onClicked: thing.coming ? hall.desk.dropFile(thing.modelData.url) : here ? hall.use(thing.modelData) : hall.desk.grab(hall.server, [thing.modelData])
                 }
                 CheckBox {
                     implicitWidth: 44
@@ -805,50 +830,77 @@ Item {
                 Press {
                     text: qsTr("Cancel")
                     onClicked: {
-                        backend.stop("survey");
+                        backend.stop("survey", String(hall.surveyJob));
                         hall.survey = null;
                     }
                 }
             }
         }
 
-        // What is being fetched.
+        // All that is on its way, also from elsewhere.
         RowLayout {
-            visible: !!hall.desk.now
+            visible: !hall.desk.idle || hall.desk.broken > 0
             Layout.fillWidth: true
-            Layout.leftMargin: 8
-            spacing: 12
-            ColumnLayout {
+            spacing: 4
+            AbstractButton {
+                id: sums
+                objectName: "serverDownloads"
                 Layout.fillWidth: true
-                spacing: 6
-                Words {
-                    Layout.fillWidth: true
-                    font.pixelSize: 13
-                    elide: Text.ElideMiddle
-                    text: {
-                        const now = hall.desk.now;
-                        if (!now)
-                            return "";
-                        return [now.count > 1 ? qsTr("%1 of %2").arg(now.number).arg(now.count) : "", now.count ? now.name : qsTr("Looking through the folder…  %1").arg(now.searching || ""), now.rate ? hall.size(now.rate) + "/s" : ""].filter(Boolean).join("  ·  ");
-                    }
+                implicitHeight: 48
+                hoverEnabled: true
+                Accessible.name: qsTr("Downloads") + ", " + hall.app.downloadWords
+                Keys.onReturnPressed: click()
+                Keys.onEnterPressed: click()
+                onClicked: hall.app.showDownloads()
+                background: Rectangle {
+                    radius: 8
+                    color: Qt.alpha(hall.app.lime, sums.hovered ? 0.16 : 0.09)
+                    border.width: sums.visualFocus ? 2 : 0
+                    border.color: hall.app.lime
                 }
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: 4
-                    radius: 2
-                    color: hall.app.line
-                    Rectangle {
-                        height: 4
-                        radius: 2
+                contentItem: RowLayout {
+                    spacing: 10
+                    Mark {
+                        Layout.leftMargin: 10
+                        text: hall.desk.idle ? "\u{F0026}" : "\u{F01DA}"
+                        font.pixelSize: 19
                         color: hall.app.lime
-                        width: parent.width * Math.min(1, hall.desk.now?.total ? hall.desk.now.bytes / hall.desk.now.total : 0)
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 5
+                        Words {
+                            Layout.fillWidth: true
+                            font.pixelSize: 13
+                            text: hall.desk.idle ? qsTr("%n downloads failed", "", hall.desk.broken) : hall.app.downloadWords
+                        }
+                        Rectangle {
+                            visible: !hall.desk.idle
+                            Layout.fillWidth: true
+                            implicitHeight: 3
+                            radius: 1.5
+                            color: hall.app.line
+                            Rectangle {
+                                height: 3
+                                radius: 1.5
+                                color: hall.app.lime
+                                width: parent.width * hall.desk.share
+                            }
+                        }
+                    }
+                    Words {
+                        Layout.rightMargin: 10
+                        text: hall.width < 420 ? "›" : qsTr("Show") + "  ›"
+                        font.pixelSize: 13
                     }
                 }
             }
             Press {
-                objectName: "serverStop"
-                text: qsTr("Stop")
-                onClicked: hall.desk.stop()
+                objectName: "serverPause"
+                visible: !hall.desk.idle
+                glyph: hall.desk.paused ? "\u{F040A}" : "\u{F03E4}"
+                tip: hall.desk.paused ? qsTr("Resume the downloads") : qsTr("Pause the downloads")
+                onClicked: hall.desk.paused ? hall.desk.resume() : hall.desk.pause()
             }
         }
 
@@ -873,7 +925,10 @@ Item {
                 glyph: "\u{F01DA}"
                 text: hall.chosen ? qsTr("Get %n selected", "", hall.chosen) : qsTr("Get %n here", "", hall.missing.length)
                 onClicked: {
-                    hall.desk.grab(hall.server, hall.chosen ? Object.values(hall.picked) : hall.missing);
+                    if (hall.chosen)
+                        hall.desk.grab(hall.server, Object.values(hall.picked));
+                    else
+                        hall.desk.grab(hall.server, hall.missing, hall.trail[hall.trail.length - 1].name);
                     hall.picked = {};
                 }
             }
@@ -935,6 +990,52 @@ Item {
                         user.forceActiveFocus();
                     }
                 }
+            }
+        }
+    }
+    Component {
+        id: rowMenu
+        Menu {
+            id: rowChoices
+            objectName: "serverRowMenu"
+            property var row
+            property string stage
+            readonly property bool coming: ["look", "wait", "run"].includes(stage)
+            background: Rectangle {
+                implicitWidth: 260
+                color: hall.app.color
+                border.color: hall.app.line
+                radius: 8
+            }
+            component Offer: MenuItem {
+                height: visible ? implicitHeight : 0
+                Keys.onReturnPressed: click()
+                Keys.onEnterPressed: click()
+            }
+            Offer {
+                visible: rowChoices.row.folder || rowChoices.stage === "here"
+                text: qsTr("Open")
+                onTriggered: hall.use(rowChoices.row)
+            }
+            Offer {
+                visible: !rowChoices.coming && rowChoices.stage !== "here" && !hall.choosing
+                text: rowChoices.stage === "fail" ? qsTr("Try again") : rowChoices.row.folder ? qsTr("Get all in this folder") : qsTr("Get")
+                onTriggered: hall.desk.grab(hall.server, [rowChoices.row])
+            }
+            Offer {
+                visible: rowChoices.stage === "wait"
+                text: qsTr("Get this first")
+                onTriggered: hall.desk.hurry(hall.desk.markOf(rowChoices.row.url)?.number)
+            }
+            Offer {
+                visible: rowChoices.coming
+                text: qsTr("Cancel the download")
+                onTriggered: hall.desk.dropFile(rowChoices.row.url)
+            }
+            Offer {
+                visible: !hall.choosing
+                text: hall.picked[rowChoices.row.url] ? qsTr("Don't select") : qsTr("Select")
+                onTriggered: hall.toggle(rowChoices.row)
             }
         }
     }

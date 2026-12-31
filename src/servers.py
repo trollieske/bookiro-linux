@@ -8,7 +8,7 @@ import fcntl
 import ipaddress
 import shutil
 import socket
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from threading import Event, Timer
@@ -93,6 +93,7 @@ class Server:
         if parts.password:
             raise ValueError('Enter a server URL without credentials')
         self.host = parts.hostname
+        self.length = -1  # What the server says of the file it is sending, when its list didn't.
         self.port = parts.port or PORTS[self.scheme]
         self.user = str(given.get('user') or unquote(parts.username or ''))
         self.secret = str(given.get('secret') or '')
@@ -402,7 +403,7 @@ class Server:
         """One file, going on from where an earlier try ended."""
         had = target.stat().st_size if target.exists() else 0
         if row['size'] >= 0 and had > row['size']:
-            target.unlink()
+            os.truncate(target, 0)
             had = 0
         if had and had == row['size']:
             return
@@ -413,13 +414,29 @@ class Server:
             self.smb(share, [f'{"reget" if had else "get"} "{path}" "{target}"'], watch=watch)
             return
         lines = ['url = ' + json.dumps(row['url']), 'output = ' + json.dumps(str(target), ensure_ascii=False), f'max-filesize = {LARGEST}']
-        try:
-            self.curl(lines + ([f'continue-at = {had}'] if had else []), watch=watch)
-        except Refused as error:
-            if not had or error.code not in (31, 33, 36) and error.status != 416:
-                raise
-            target.unlink()  # It can't go on from there.
-            self.curl(lines, watch=watch)
+        with tempfile.NamedTemporaryFile() as head:
+            if row['size'] < 0 and self.scheme in ('http', 'https'):
+                # A page that lists files seldom tells how large they are, but the answer does.
+                lines.append('dump-header = ' + json.dumps(head.name))
+                inner = watch
+
+                def watch():
+                    if self.length < 0:
+                        head.seek(0)
+                        last = head.read(100000).split(b'HTTP/')[-1]
+                        found = re.match(rb'[\d.]+ 20\d', last) and re.search(rb'(?im)^content-length: *(\d{1,15})\r?$', last)
+                        if found:
+                            self.length = int(found[1]) + (had if b' 206' in last[:9] else 0)
+                    inner()
+            self.length = -1
+            try:
+                self.curl(lines + ([f'continue-at = {had}'] if had else []), watch=watch)
+            except Refused as error:
+                if not had or error.code not in (31, 33, 36) and error.status != 416:
+                    raise
+                os.truncate(target, 0)  # It can't go on from there.
+                self.length = -1
+                self.curl(lines, watch=watch)
 
     def send(self, file, url):
         if self.scheme == 'smb':
@@ -566,22 +583,21 @@ def windows(text, url):
 
 
 class Shelves:
-    """The files of one server, in a folder of its own, and what is known of them. One job at a time writes there."""
+    """The files of one server, in a folder of its own, and what is known of them. Several jobs may fetch into it at a time."""
     def __init__(self, server, downloads):
         name = server.host if server.port == PORTS[server.scheme] and server.scheme != 'http' else f'{server.host} {server.scheme} {server.port}'
         self.server = server
         self.folder = downloads / 'Servers' / (re.sub(r'[^\w. -]', '_', name).strip('. ')[:120] or 'server')
         self.file = self.folder / '.bookiro.json'
-        self.known = {}
+        self.known, self.news = {}, {}
 
-    def __enter__(self):
+    @contextmanager
+    def alone(self):
+        """A moment without the other jobs. Never held while a book is on its way."""
         self.folder.mkdir(parents=True, exist_ok=True)
-        self.lock = (self.folder / '.lock').open('w')
-        fcntl.flock(self.lock, fcntl.LOCK_EX)
-        return self.load()
-
-    def __exit__(self, *_):
-        self.lock.close()
+        with (self.folder / '.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
 
     def load(self):
         with suppress(OSError, ValueError, AttributeError, RecursionError):
@@ -590,7 +606,12 @@ class Shelves:
         return self
 
     def save(self):
-        replace(self.file, self.known)
+        """Adds what this job has learned to what others have written since."""
+        with self.alone():
+            self.load()
+            self.known |= self.news
+            replace(self.file, self.known)
+        self.news = {}
 
     def place(self, url):
         """Where a file from the server goes. Its folders keep their names, as they often tell the author."""
@@ -620,7 +641,7 @@ class Shelves:
         return 'here' if file.is_file() else 'gone' if old[2] else 'seen'
 
     def note(self, row, here):
-        self.known[row['url']] = [row['size'], row['time'] if row['exact'] else 0, here]
+        self.known[row['url']] = self.news[row['url']] = [row['size'], row['time'] if row['exact'] else 0, here]
 
 
 def readable(name):
@@ -628,35 +649,38 @@ def readable(name):
 
 
 def wanted(files):
-    """Books and sound, and the covers beside them, which come first so that they are there when a book is added."""
+    """Books and sound, each with the cover beside it, which is fetched first so that it is there when the book is added."""
     media = [row for row in files if readable(row['name'])]
-    folders = {row['url'].rpartition('/')[0] for row in media}
     jackets = {}
     for row in files:
         folder = row['url'].rpartition('/')[0]
-        if row['name'].lower() in JACKETS and folder in folders and row['size'] < 12 * MB:
+        if row['name'].lower() in JACKETS and row['size'] < 12 * MB:
             best = jackets.get(folder)
             if not best or JACKETS.index(row['name'].lower()) < JACKETS.index(best['name'].lower()):
                 jackets[folder] = row
-    return list(jackets.values()) + sorted(media, key=lambda row: natural(unquote(row['url'])))
+    for row in media:
+        if jacket := jackets.get(row['url'].rpartition('/')[0]):
+            row['cover'] = jacket
+    return sorted(media, key=lambda row: natural(unquote(row['url'])))
 
 
 def gather(server, shelves, rows, cache, tell):
-    """Fetches files one by one. A bad one is told about at the end and doesn't stop the rest."""
-    total = sum(max(0, row['size']) for row in rows)
-    count = sum(readable(row['name']) for row in rows)
-    if total > shutil.disk_usage(shelves.folder).free - ROOM:
+    """Fetches files one by one, and tells how it goes with each. A bad one doesn't stop the rest."""
+    shelves.folder.mkdir(parents=True, exist_ok=True)
+    if sum(max(0, row['size']) for row in rows) > shutil.disk_usage(shelves.folder).free - ROOM:
         raise ValueError('Not enough room for this transfer')
     partial = shelves.folder / '.partial'
-    partial.mkdir(exist_ok=True)
-    done, number, failed, ready = 0, 0, [], []
-    told = begun = time.monotonic()
-    fetched = 0
+    for old in partial.glob('*'):
+        # Called off, and not asked for again.
+        with suppress(OSError):
+            if time.time() - old.stat().st_mtime > 7 * 86400:
+                old.unlink()
+    ready, given, jackets = [], 0, set()
 
     def give(all_of_it=False):
         # Shown as they come, but not one by one, as each time redraws the library.
         nonlocal ready, given
-        if ready and (all_of_it or time.monotonic() - given > 4):
+        if ready and (all_of_it or time.monotonic() - given > 3):
             shelves.save()
             books = []
             for file in ready:
@@ -668,40 +692,30 @@ def gather(server, shelves, rows, cache, tell):
                     book['author'] = ''
             tell(rows=books)
             ready, given = [], time.monotonic()
-    given = begun
-    try:
-        for row in rows:
-            media = readable(row['name'])
-            number += media
-            target = shelves.place(row['url'])
-            if not media:
-                target = target.with_name('cover.jpg')
-            if shelves.state(row) == 'here' and target.is_file():
-                shelves.note(row, 'here')
-                done += max(0, row['size'])
-                if media:
-                    ready.append(target)
-                give()
-                continue
-            old = shelves.known.get(row['url'])
-            if old and old[2] and media and old[0] >= 0 and target.is_file() and target.stat().st_size != old[0]:
-                shelves.note(row, 'here')  # Someone has changed it here, and theirs stays.
-                continue
-            tmp = partial / digest(f'{row["url"]}\n{row["size"]}\n{row["time"] if row["exact"] else 0}')
 
-            def watch(last=[0.0]):
+    def bring(row, target, quiet=False):
+        tmp = partial / digest(f'{row["url"]}\n{row["size"]}\n{row["time"] if row["exact"] else 0}')
+        with shelves.alone():
+            partial.mkdir(exist_ok=True)
+            hold = tmp.open('ab')
+        with hold:
+            # One that was stopped a moment ago may still be letting go of it.
+            fcntl.flock(hold, fcntl.LOCK_EX)
+            tmp.touch()
+            server.length = -1
+            start, begun, told = tmp.stat().st_size, time.monotonic(), 0
+
+            def watch():
                 nonlocal told
-                if time.monotonic() - told > .4:
-                    told = time.monotonic()
-                    size = tmp.stat().st_size if tmp.exists() else 0
-                    if size > LARGEST:
-                        raise ValueError('File too large')
-                    if shutil.disk_usage(shelves.folder).free < ROOM // 2:
-                        raise ValueError('Not enough room for this transfer')
-                    pace = (fetched + max(0, size - start)) / max(.5, told - begun)
-                    tell(name=row['name'], number=number, count=count, bytes=done + size, total=total, rate=round(pace))
-            start = tmp.stat().st_size if tmp.exists() else 0
-            told = 0
+                if quiet or time.monotonic() - told < .4:
+                    return
+                told = time.monotonic()
+                size = tmp.stat().st_size if tmp.exists() else 0
+                if size > LARGEST:
+                    raise ValueError('File too large')
+                if shutil.disk_usage(shelves.folder).free < ROOM // 2:
+                    raise ValueError('Not enough room for this transfer')
+                tell(url=row['url'], bytes=size, size=row['size'] if row['size'] >= 0 else server.length, rate=round(max(0, size - start) / max(.5, told - begun)))
             watch()
             for attempt in range(TRIES):
                 try:
@@ -709,45 +723,52 @@ def gather(server, shelves, rows, cache, tell):
                     size = tmp.stat().st_size if tmp.exists() else -1
                     if size < 0 or row['size'] >= 0 and size != row['size']:
                         raise Refused(18)  # Cut short, or still on its way to the server.
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(tmp, target)
-                    if row['time']:
-                        os.utime(target, (time.time(), row['time'] / 1000))
-                    fetched += size - start
-                    done += size
-                    shelves.note(row, 'here')
-                    if media:
-                        ready.append(target)
                     break
                 except Refused as error:
-                    if error.code in AWAY and attempt == TRIES - 1:
-                        raise
                     if error.code not in BROKEN + AWAY or attempt == TRIES - 1:
-                        if media:
-                            failed.append(row['name'])
-                        break
+                        if not tmp.stat().st_size:
+                            tmp.unlink()  # Nothing to go on with.
+                        raise
                     time.sleep(attempt + 1)
-            give()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(tmp, target)
+            if row['time']:
+                os.utime(target, (time.time(), row['time'] / 1000))
+            shelves.note(row, 'here')
+    try:
+        for row in rows:
+            target = shelves.place(row['url'])
+            jacket = row.get('cover')
+            if jacket and jacket['url'] not in jackets and server.owns(jacket['url']):
+                jackets.add(jacket['url'])
+                front = shelves.place(jacket['url']).with_name('cover.jpg')
+                if shelves.state(jacket) == 'changed' or not front.is_file():
+                    with suppress(Refused, OSError):  # Two jobs may want the same, and a book can do without.
+                        bring(jacket, front, quiet=True)
+            old = shelves.known.get(row['url'])
+            # Someone has changed it here, and theirs stays.
+            mine = old and old[2] and old[0] >= 0 and target.is_file() and target.stat().st_size != old[0]
+            try:
+                if mine or shelves.state(row) == 'here' and target.is_file():
+                    shelves.note(row, 'here')
+                else:
+                    bring(row, target)
+                ready.append(target)
+                give()  # In the library first, so that it can be opened once it is said to be here.
+                tell(ended=row['url'], key=str(target))
+            except Refused as error:
+                # What is wrong with the server is wrong for the rest as well.
+                if error.code in AWAY + (8, 67) or error.status == 401:
+                    raise
+                tell(ended=row['url'], key='', why=explain(error), away=error.code in BROKEN)
+            except ValueError as error:
+                if 'room' in str(error):
+                    raise
+                tell(ended=row['url'], key='', why=explain(error))
     finally:
         give(True)
-        with suppress(OSError):
+        with suppress(OSError), shelves.alone():
             partial.rmdir()  # Only when nothing is left to go on with.
-    return failed
-
-
-def expand(server, entries, tell):
-    """The files that were pointed at, and those in the folders that were."""
-    files, missed = [], 0
-    for row in entries:
-        if not server.owns(row['url']):
-            raise ValueError('Enter the address of a server')
-        if row['folder']:
-            more, lost = server.walk(row['url'], lambda count: tell(searching=len(files) + count))
-            files += more
-            missed += lost
-        else:
-            files.append(row)
-    return wanted({row['url']: row for row in files}.values()), missed
 
 
 # Jobs
@@ -762,6 +783,7 @@ def looked(server, url, downloads):
     rows = [row for row in server.open(url) if not row['name'].startswith('.')]
     shelves = Shelves(server, downloads).load()
     shown_rows, other = [], 0
+    wanted(rows)
     for row in ordered(rows)[:ENTRIES]:
         if row['folder']:
             shown_rows.append(row)
@@ -773,28 +795,25 @@ def looked(server, url, downloads):
     return dict(entries=shown_rows, other=other)
 
 
-def followed(server, job, cache, tell):
-    """What has come to the folders someone follows since the last look. What was deleted here is not fetched again."""
-    fresh, failed, missed = 0, [], 0
-    with Shelves(server, Path(job['downloads'])) as shelves:
-        for url in job['folders']:
-            if not server.owns(url):
-                continue
-            files, lost = server.walk(url)
-            missed += lost
-            files = wanted(files)
+def followed(server, job):
+    """What has come to the folders someone follows since the last look. What was deleted here is not among it."""
+    fresh, missed = [], 0
+    shelves = Shelves(server, Path(job['downloads'])).load()
+    for url in job['folders']:
+        if not server.owns(url):
+            continue
+        files, lost = server.walk(url)
+        missed += lost
+        for row in wanted(files):
+            state = shelves.state(row)
             if job.get('mark'):
-                for row in files:
-                    if shelves.state(row) == 'new':
-                        shelves.note(row, '')
-                continue
-            rows = [row for row in files if shelves.state(row) in ('new', 'changed')]
-            # A cover alone is no news.
-            if any(readable(row['name']) for row in rows):
-                fresh += sum(readable(row['name']) for row in rows)
-                failed += gather(server, shelves, rows, cache, tell)
+                if state == 'new':
+                    shelves.note(row, '')
+            elif state in ('new', 'changed'):
+                fresh.append(row)
+    if job.get('mark'):
         shelves.save()
-    return dict(checked=True, fresh=fresh - len(failed), failed=failed, missed=missed)
+    return dict(checked=True, files=list({row['url']: row for row in fresh}.values()), missed=missed)
 
 
 def shared(job, cache):
@@ -865,19 +884,17 @@ def serve(job, cache):
         server.recall()
         if op == 'survey':
             files, missed = server.walk(asked['url'], lambda count: tell(searching=count))
-            media = [row for row in files if readable(row['name'])]
-            tell(surveyed=len(media), size=sum(max(0, row['size']) for row in media), missed=missed)
+            media = wanted(files)
+            tell(surveyed=len(media), size=sum(max(0, row['size']) for row in media), missed=missed, files=media if asked.get('files') else [])
         elif op == 'grab':
-            rows, missed = expand(server, asked['entries'], tell)
-            if not rows:
-                raise ValueError('No supported files')
-            with Shelves(server, Path(job['downloads'])) as shelves:
-                failed = gather(server, shelves, rows, cache, tell)
-            tell(finished=True, failed=failed, missed=missed)
+            if not all(server.owns(row['url']) and not row['folder'] for row in asked['entries']):
+                raise ValueError('Enter the address of a server')
+            gather(server, Shelves(server, Path(job['downloads'])).load(), asked['entries'], cache, tell)
+            tell(finished=True)
         elif op == 'follow':
-            tell(**followed(server, asked, cache, tell))
+            tell(**followed(server, asked))
     except Ask as ask:
         tell(ask=ask.kind, detail=ask.detail, server=server.tell())
     except (*DAMAGED, OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError) as error:
-        away = isinstance(error, Refused) and error.code in AWAY + BROKEN or isinstance(error, socket.gaierror)
+        away = isinstance(error, Refused) and error.code in AWAY + BROKEN + (8,) or isinstance(error, socket.gaierror)
         tell(trouble=SAID[6] if isinstance(error, socket.gaierror) else explain(error), away=away)

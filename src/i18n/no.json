@@ -9,7 +9,6 @@
   "Home": "Hjem",
   "Add files": "Legg til filer",
   "Folder": "Mappe",
-  "Sources": "Kilder",
   "Books": "Bøker",
   "Audiobooks": "Lydbøker",
   "Podcasts": "Podkaster",
@@ -23,9 +22,6 @@
   "Import Bookiro backup?": "Importer Bookiro-sikkerhetskopi?",
   "Import trusted media into Downloads/Bookiro. Matching podcast positions will be replaced.": "Importer betrodde filer til Downloads/Bookiro. Posisjoner i samsvarende podkaster erstattes.",
   "Save library to a new ZIP file": "Lagre biblioteket i en ny ZIP-fil",
-  "Subscribe or download": "Abonner eller last ned",
-  "RSS, Atom or magnet link": "RSS, Atom eller magnetlenke",
-  "Search Apple Podcasts": "Søk i Apple Podcasts",
   "Podcast name": "Podkastnavn",
   "Username (optional)": "Brukernavn (valgfritt)",
   "Select a podcast to subscribe": "Velg en podkast å abonnere på",
@@ -35,10 +31,6 @@
   "Start BitTorrent?": "Start BitTorrent?",
   "Peers can see your IP address. Files upload while downloading. Save to Downloads/Bookiro and import on completion?": "Andre deltakere kan se IP-adressen din. Du laster opp mens du laster ned. Lagre i Downloads/Bookiro og importer når nedlastingen er ferdig?",
   "Settings": "Innstillinger",
-  "Open torrent file": "Åpne torrentfil",
-  "Paste magnet link": "Lim inn magnetlenke",
-  "Transfers": "Overføringer",
-  "No queued torrents": "Ingen torrenter i kø",
   "Pause": "Pause",
   "Resume": "Fortsett",
   "Refresh": "Oppdater",
@@ -50,7 +42,6 @@
   "Bring your library to Bookiro": "Samle biblioteket ditt i Bookiro",
   "Drop books, audio or a Calibre folder here": "Slipp bøker, lyd eller en Calibre-mappe her",
   "Your media": "Ditt innhold",
-  "Sources and tools": "Kilder og verktøy",
   "Back up library…": "Sikkerhetskopier biblioteket…",
   "Import backup…": "Importer sikkerhetskopi…",
   "Search library  ·  Ctrl+F": "Søk i biblioteket  ·  Ctrl+F",
@@ -83,7 +74,6 @@
   "Off": "Av",
   "Play": "Spill av",
   "Read": "Les",
-  "Podcast, feed or link": "Podkast, RSS eller lenke",
   "Listen on": "Lytt videre",
   "Read on": "Les videre",
   "Also in progress": "Også i gang",
@@ -345,7 +335,6 @@
   "Looking through the folder…  %1": "Ser gjennom mappen…  %1",
   "Only what comes from now on": "Bare det som kommer heretter",
   "Get all of it too": "Hent alt det andre også",
-  "Stop": "Stopp",
   "Use this folder": "Bruk denne mappen",
   "Following this folder": "Følger denne mappen",
   "Follow this folder": "Følg denne mappen",
@@ -372,10 +361,6 @@
   "This folder holds too much. Choose one inside it": "Denne mappen har for mye i seg. Velg en mappe inni den",
   "The name of this file can't be used": "Navnet på denne filen kan ikke brukes",
   "Clear": "Tøm",
-  "%n files could not be fetched": {
-    "one": "%n fil kunne ikke hentes",
-    "other": "%n filer kunne ikke hentes"
-  },
   "%n new from your servers": {
     "one": "%n ny fra serverne dine",
     "other": "%n nye fra serverne dine"
@@ -395,5 +380,55 @@
   "Get %n here": {
     "one": "Hent %n her",
     "other": "Hent %n her"
-  }
+  },
+  "The download failed": "Nedlastingen feilet",
+  "Waiting": "I kø",
+  "Downloading, %1 %": "Laster ned, %1 %",
+  "Add a link": "Legg til en lenke",
+  "Downloads": "Nedlastinger",
+  "Find a podcast": "Finn en podkast",
+  "Open a book catalog": "Åpne en bokkatalog",
+  "Link": "Lenke",
+  "Book catalog": "Bokkatalog",
+  "Paste the address of a feed, a magnet, a book or audio file on the web, or a server such as ftp://nas.local": "Lim inn adressen til en strøm, en magnetlenke, en bok eller lydfil på nettet, eller en server som ftp://nas.local",
+  "Searches Apple Podcasts. The address of a feed works too": "Søker i Apple Podcasts. Adressen til en strøm virker også",
+  "The address of a Calibre library or another OPDS catalog": "Adressen til et Calibre-bibliotek eller en annen OPDS-katalog",
+  "Paused": "Pauset",
+  "%n left": {
+    "one": "%n igjen",
+    "other": "%n igjen"
+  },
+  "The server doesn't answer. Trying again soon": "Serveren svarer ikke. Prøver igjen snart",
+  "Cancel the download": "Avbryt nedlastingen",
+  "Files": "Filer",
+  "Books, audio, a torrent or a backup": "Bøker, lyd, torrent eller sikkerhetskopi",
+  "With all that is in it": "Med alt som ligger i den",
+  "Server": "Server",
+  "FTP, NAS, Windows share or WebDAV": "FTP, NAS, Windows-deling eller WebDAV",
+  "Search by name": "Søk etter navn",
+  "A feed, a magnet or a book on the web": "En strøm, magnetlenke eller bok på nettet",
+  "%n downloads failed": {
+    "one": "%n nedlasting feilet",
+    "other": "%n nedlastinger feilet"
+  },
+  "%n downloaded": {
+    "one": "%n lastet ned",
+    "other": "%n lastet ned"
+  },
+  "Try again": "Prøv igjen",
+  "Show": "Vis",
+  "Resume the downloads": "Fortsett nedlastingene",
+  "Pause the downloads": "Sett nedlastingene på pause",
+  "Get this first": "Hent denne først",
+  "Don't select": "Fjern markeringen",
+  "Select": "Marker",
+  "%n files": {
+    "one": "%n fil",
+    "other": "%n filer"
+  },
+  "Starting…": "Starter…",
+  "Remove from the list": "Fjern fra listen",
+  "Try all again": "Prøv alle på nytt",
+  "Clear finished": "Fjern ferdige",
+  "Nothing is being downloaded. Choose several books at once if you like. They are fetched side by side, and you can go on reading meanwhile.": "Ingenting lastes ned nå. Velg gjerne flere bøker samtidig. De hentes side om side, og du kan lese videre imens."
 }

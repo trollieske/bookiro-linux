@@ -50,6 +50,7 @@ Made for the mouse, touchpad, touchscreen and keyboard, and for every window fro
 - **Missing titles and covers** are found online when you ask for it, and only certain matches are used.
 - **Pick up on another Linux machine.** Places, bookmarks and highlights sync through a folder you already share, for example with Syncthing, or one on your own server.
 - **Your server, one click away.** Browse folders on a NAS, an FTP server or a Windows share, and fetch a book or the whole folder. Follow a folder and new books come by themselves.
+- **Downloads you can see.** Pick as many as you like. Several come at once, each with its own progress, and you can pause, reorder or cancel. The queue is still there after a restart.
 - **More ways in:** public Calibre catalogs (OPDS), direct links and torrents.
 - **English, Norwegian and Danish.**
 

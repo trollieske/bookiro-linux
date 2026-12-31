@@ -4240,6 +4240,9 @@ private:
         QString url;
         // Only who says this in the Authorization header is let in.
         QByteArray login;
+        // How long a page takes in ms, and how many it sends at once before it hangs up on the next.
+        QHash<QString, int> slow;
+        int crowd = 99, busy = 0, busiest = 0;
         Web() {
             server.listen(QHostAddress::LocalHost);
             url = QString("http://127.0.0.1:%1").arg(server.serverPort());
@@ -4254,7 +4257,24 @@ private:
                     asked << path;
                     if (!login.isEmpty() && !head.contains(login))
                         socket->write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n");
-                    else if (moved.contains(path))
+                    else if (slow.contains(path) && busy >= crowd)
+                        ;
+                    else if (slow.contains(path) && pages.contains(path)) {
+                        busiest = qMax(busiest, ++busy);
+                        QObject::connect(socket, &QObject::destroyed, &server, [this] { --busy; });
+                        socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + QByteArray::number(pages[path].size()) + "\r\n\r\n");
+                        auto *clock = new QTimer(socket);
+                        const auto page = pages[path];
+                        QObject::connect(clock, &QTimer::timeout, socket, [=, at = 0]() mutable {
+                            socket->write(page.mid(page.size() * at / 20, page.size() * (at + 1) / 20 - page.size() * at / 20));
+                            if (++at == 20) {
+                                clock->stop();
+                                socket->disconnectFromHost();
+                            }
+                        });
+                        clock->start(slow[path] / 20);
+                        return;
+                    } else if (moved.contains(path))
                         socket->write("HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: " + moved[path].toUtf8() + "\r\n\r\n");
                     else if (pages.contains(path))
                         socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + QByteArray::number(pages[path].size()) + "\r\n\r\n" + pages[path]);
@@ -4806,13 +4826,10 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
             QTest::keyClick(shown, Qt::Key_L, Qt::ControlModifier);
             if (!QTest::qWaitFor([&] { return link->property("opened").toBool(); }))
                 return false;
-            // Up to the kinds, down to the one wanted, and back to the address.
-            QTest::keyClick(shown, Qt::Key_Backtab, Qt::ShiftModifier);
-            for (int i = 0; i < 5; ++i)
-                QTest::keyClick(shown, Qt::Key_Up);
-            for (int i = 0; i < kind; ++i)
-                QTest::keyClick(shown, Qt::Key_Down);
-            QTest::keyClick(shown, Qt::Key_Tab);
+            // Back to the kind that is wanted. Choosing it leads to the address again.
+            for (int i = 3; i > kind; --i)
+                QTest::keyClick(shown, Qt::Key_Backtab, Qt::ShiftModifier);
+            QTest::keyClick(shown, Qt::Key_Space);
             for (const QChar c : address)
                 QTest::keyClick(shown, c.toLatin1());
             QTest::keyClick(shown, Qt::Key_Return);
@@ -4830,7 +4847,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
         QVERIFY(ask(0, web.url + "/En%20bok.txt?key=1"));
         QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 2, 10000);
         QCOMPARE(app.backend.library()[0].toMap()["title"].toString(), QString("En bok"));
-        QTRY_VERIFY(app.window->findChild<QObject *>("serverDesk")->property("now").isNull());
+        QTRY_VERIFY(app.window->findChild<QObject *>("serverDesk")->property("idle").toBool());
         // What was fetched can be read.
         auto *shelf = item(shown->contentItem(), "shelf");
         QTest::keyClick(shown, Qt::Key_1, Qt::ControlModifier);
@@ -5890,8 +5907,12 @@ private slots:
         press(add);
         QObject *menu = nullptr;
         QTRY_VERIFY((menu = app.window->property("adding").value<QObject *>()) && menu->property("opened").toBool());
-        QVERIFY(entry(menu, "Transfers") && entry(menu, "Add files"));
-        for (int i = 0; i < 8 && !entry(menu, "Podcast, feed or link")->hasActiveFocus(); ++i)
+        QVERIFY(entry(menu, "Downloads") && entry(menu, "Files") && entry(menu, "Server"));
+        if (const auto to = qEnvironmentVariable("BOOKIRO_SHOTS"); !to.isEmpty()) {
+            QTest::qWait(400);
+            app.window->grabWindow().save(to + "/add-menu.png");
+        }
+        for (int i = 0; i < 12 && !entry(menu, "Link")->hasActiveFocus(); ++i)
             QTest::keyClick(app.window, Qt::Key_Down);
         QTest::keyClick(app.window, Qt::Key_Return);
         QTRY_VERIFY(app.window->findChild<QObject *>("link")->property("opened").toBool());
@@ -6265,7 +6286,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 1, 15000);
         QCOMPARE(app.backend.library().first().toMap()["title"].toString(), QString("Sult"));
         QCOMPARE(app.backend.library().first().toMap()["author"].toString(), QString());
-        QTRY_VERIFY(desk->property("now").isNull());
+        QTRY_VERIFY(desk->property("idle").toBool());
         QTest::qWait(900);
         shoot("fetched");
         // Into the folder, all of it, and back up to where one was.
@@ -6276,7 +6297,7 @@ private slots:
         press(within("serverGet"));
         QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 3, 15000);
         QCOMPARE(app.backend.library().first().toMap()["author"].toString(), QString("Lyd"));
-        QTRY_VERIFY(desk->property("now").isNull());
+        QTRY_VERIFY(desk->property("idle").toBool());
         QTRY_VERIFY_WITH_TIMEOUT(!within("serverGet")->isVisible(), 5000);
         // Followed from now on. What comes later is fetched, and only that.
         QTest::qWait(300);
@@ -6320,6 +6341,244 @@ private slots:
         QTRY_VERIFY(!sheet->property("visible").toBool());
         // No password, and nothing else that should not be there, is written down.
         QVERIFY(!app.backend.get("servers", "").toString().contains("secret"));
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+        desk->setProperty("servers", QVariantList());
+        app.backend.save("servers", "[]");
+    }
+
+    // Several are asked for while the first is on its way. Each is seen on its row and in the list of downloads.
+    void severalAreFetchedAtOnce_data() { aServerIsBrowsed_data(); }
+    void severalAreFetchedAtOnce() {
+        QFETCH(QString, view);
+        Web web;
+        QByteArray index;
+        for (const char *name : {"A", "B", "C", "D", "E", "F"}) {
+            const QString path = QString("/%1.txt").arg(name);
+            index += "<a href='" + path.mid(1).toUtf8() + "'>" + path.mid(1).toUtf8() + "</a>";
+            web.pages[path] = QByteArray(400000, name[0]);
+            web.slow[path] = 3000;
+        }
+        web.pages["/"] = index;
+        QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/Bookiro/Servers").removeRecursively();
+        Stage app;
+        QVERIFY(app.ready());
+        app.window->setProperty("lookOnline", false);
+        auto *desk = app.window->findChild<QObject *>("serverDesk");
+        desk->setProperty("servers", QVariantList());
+        app.backend.save("downloads", "[]");
+        app.backend.save("downloadsPaused", false);
+        auto *shown = arranged(app, view);
+        QVERIFY(shown);
+        const auto shoot = [&](const char *name) {
+            if (const auto to = qEnvironmentVariable("BOOKIRO_SHOTS"); !to.isEmpty()) shown->grabWindow().save(to + "/" + view + "-" + name + ".png");
+        };
+        const auto within = [&](const char *name) { return item(shown->contentItem(), name); };
+        const auto stage = [&](int row) { auto *line = lineOf(within("serverFolder"), row); return line ? line->property("stage").toString() : QString(); };
+        const auto about = [&](int row) { return lineOf(within("serverFolder"), row)->property("about").toString(); };
+        QMetaObject::invokeMethod(app.window, "browseServer", Q_ARG(QVariant, web.url + "/"));
+        QTRY_VERIFY(within("serverAddress") && within("serverAddress")->hasActiveFocus());
+        QTest::keyClick(shown, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(within("serverFolder")->property("count").toInt(), 6, 15000);
+        QTest::qWait(300);
+        // One click each. The mark is there at once, and not when the first is done.
+        for (int i = 0; i < 5; ++i) {
+            press(lineOf(within("serverFolder"), i));
+            QVERIFY2(QStringList({"wait", "run"}).contains(stage(i)), qPrintable(QString::number(i) + stage(i)));
+        }
+        QCOMPARE(stage(3), QString("wait"));
+        QCOMPARE(stage(5), QString("new"));
+        // Clicked again it is not fetched twice, and not called off either.
+        press(lineOf(within("serverFolder"), 1));
+        QCOMPARE(desk->property("total").toInt(), 5);
+        QTRY_VERIFY_WITH_TIMEOUT(web.busiest == 3 && about(0).contains('%') && about(1).contains('%') && about(2).contains('%'), 10000);
+        shoot("several");
+        QVERIFY(within("serverDownloads")->isVisible());
+        // The list, over the server.
+        press(within("serverDownloads"));
+        auto *jobs = app.window->findChild<QObject *>("jobs");
+        QTRY_VERIFY(jobs->property("opened").toBool());
+        QTRY_COMPARE(within("downloadList")->property("count").toInt(), 5);
+        QTRY_VERIFY(within("downloadList")->hasActiveFocus());
+        QTest::qWait(200);
+        shoot("downloads");
+        // Paused, all of them stay where they are. Then on again.
+        press(within("downloadsPause"));
+        QTRY_COMPARE(desk->property("active").toInt(), 0);
+        QCOMPARE(desk->property("behind").toInt() + desk->property("finished").toInt(), 5);
+        QTest::qWait(300);
+        shoot("paused");
+        press(within("downloadsPause"));
+        QTRY_VERIFY(desk->property("active").toInt() > 0);
+        // The last one is called off with the keyboard.
+        QTest::keyClick(shown, Qt::Key_End);
+        within("downloadList")->setProperty("currentIndex", 4);
+        QTest::keyClick(shown, Qt::Key_Delete);
+        QTRY_COMPARE(within("downloadList")->property("count").toInt(), 4);
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 4, 20000);
+        QTRY_VERIFY(desk->property("idle").toBool());
+        QTest::qWait(300);
+        shoot("done");
+        press(within("downloadsClear"));
+        QTRY_COMPARE(desk->property("line").value<QObject *>()->property("count").toInt(), 0);
+        QTest::qWait(300);
+        shoot("nothing");
+        QTest::keyClick(shown, Qt::Key_Escape);
+        QTRY_VERIFY(!jobs->property("visible").toBool());
+        for (int i = 0; i < 4; ++i) QCOMPARE(stage(i), QString("here"));
+        QCOMPARE(stage(4), QString("new"));
+        QTest::qWait(400);
+        // The menu on a row.
+        auto *last = lineOf(within("serverFolder"), 4);
+        QTest::mouseClick(shown, Qt::RightButton, {}, last->mapToScene({120, last->height() / 2}).toPoint());
+        QTRY_VERIFY(saying(shown->contentItem(), "Select"));
+        QTest::qWait(300);
+        shoot("row-menu");
+        // And not that of the book behind the sheet.
+        QVERIFY(!saying(shown->contentItem(), "Remove from library"));
+        QVERIFY(tapped(shown, "Get"));
+        QTRY_VERIFY(stage(4) == "run");
+        press(item(last, "serverRowGet"));
+        QTRY_COMPARE(stage(4), QString("new"));
+        // Out of the server, it is still told of.
+        web.slow["/F.txt"] = 6000;
+        QTest::qWait(300);
+        press(lineOf(within("serverFolder"), 5));
+        QMetaObject::invokeMethod(app.window->findChild<QObject *>("serverSheet"), "close");
+        auto *told = view == "wide" ? within("sideDownloads") : within("downloadStrip");
+        QTRY_VERIFY(told && told->isVisible());
+        QTest::qWait(1500);
+        shoot("outside");
+        QTRY_VERIFY(desk->property("share").toDouble() > 0);
+        // And it is there after Bookiro has been closed.
+        QTRY_VERIFY(app.backend.get("downloads", "").toString().contains("F.txt"));
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 5, 20000);
+        // The sidebar keeps what has come in sight, until it is cleared.
+        QTRY_COMPARE(told->isVisible(), view == "wide");
+        QTRY_COMPARE(app.backend.get("downloads", "").toString(), QString("[]"));
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+        desk->setProperty("servers", QVariantList());
+        app.backend.save("servers", "[]");
+    }
+
+    // A folder is one line, however much is in it. What fails is told, and can be tried again.
+    void aFolderIsOneDownload() {
+        Web web;
+        web.pages["/"] = "<a href='Lyd/'>Lyd/</a><a href='Sult.txt'>Sult.txt</a>";
+        web.pages["/Lyd/"] = "<a href='Inne/'>Inne/</a><a href='1.txt'>1.txt</a><a href='2.txt'>2.txt</a>";
+        web.pages["/Lyd/Inne/"] = "<a href='3.txt'>3.txt</a>";
+        for (const char *path : {"/Lyd/1.txt", "/Lyd/Inne/3.txt"}) { web.pages[path] = QByteArray(100000, 'x'); web.slow[path] = 1500; }
+        QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/Bookiro/Servers").removeRecursively();
+        Stage app;
+        QVERIFY(app.ready());
+        app.window->setProperty("lookOnline", false);
+        auto *desk = app.window->findChild<QObject *>("serverDesk");
+        app.backend.save("downloadsPaused", false);
+        desk->setProperty("servers", QVariantList());
+        auto *shown = arranged(app, "wide");
+        const auto within = [&](const char *name) { return item(shown->contentItem(), name); };
+        QMetaObject::invokeMethod(app.window, "browseServer", Q_ARG(QVariant, web.url + "/"));
+        QTRY_VERIFY(within("serverAddress") && within("serverAddress")->hasActiveFocus());
+        QTest::keyClick(shown, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(within("serverFolder")->property("count").toInt(), 2, 15000);
+        QTest::qWait(300);
+        const auto stage = [&] { return lineOf(within("serverFolder"), 0)->property("stage").toString(); };
+        press(item(lineOf(within("serverFolder"), 0), "serverRowGet"));
+        QCOMPARE(stage(), QString("look"));
+        QTRY_COMPARE_WITH_TIMEOUT(stage(), QString("run"), 10000);
+        auto *line = desk->property("line").value<QObject *>();
+        QCOMPARE(line->property("count").toInt(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(stage(), QString("fail"), 20000);
+        QTRY_COMPARE(app.backend.library().size(), 2);
+        QCOMPARE(desk->property("broken").toInt(), 1);
+        // It is there now.
+        web.pages["/Lyd/2.txt"] = "To";
+        press(item(lineOf(within("serverFolder"), 0), "serverRowGet"));
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 3, 15000);
+        QTRY_VERIFY(desk->property("idle").toBool());
+        QCOMPARE(desk->property("broken").toInt(), 0);
+        QCOMPARE(line->property("count").toInt(), 1);
+        QCOMPARE(web.asked.count("/Lyd/1.txt"), 1);
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+        desk->setProperty("servers", QVariantList());
+        app.backend.save("servers", "[]");
+    }
+
+    // An episode gets in the same line, and says so where it is listed.
+    void anEpisodeIsDownloaded() {
+        FakeWorker worker("if job['op'] == 'offline':\n    print(json.dumps(dict(url=json.loads(job['src'])['key'], bytes=400, size=1000, rate=200)), flush=True)\n    time.sleep(2)\n    open(here + '/e.mp3', 'w').write('x')\n    print(json.dumps(dict(offline='file://' + here + '/e.mp3', key=json.loads(job['src'])['key'])), flush=True)\n    sys.exit()\n" + answers());
+        Stage app;
+        QVERIFY(app.ready());
+        app.backend.save("downloadsPaused", false);
+        app.window->resize(1300, 800);
+        QVERIFY(fetch(app, worker, {media("e1", 2, {{"feed", "https://f"}, {"author", "Show"}})}));
+        auto *desk = app.window->findChild<QObject *>("serverDesk");
+        const auto row = app.backend.library().first();
+        const auto told = [&] { QVariant said; QMetaObject::invokeMethod(app.window, "comingOf", Q_RETURN_ARG(QVariant, said), Q_ARG(QVariant, row)); return said.toString(); };
+        QMetaObject::invokeMethod(desk, "episode", Q_ARG(QVariant, row));
+        QCOMPARE(desk->property("active").toInt(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(told(), QString("Downloading, 40 %"), 5000);
+        QVERIFY(item(app.window->contentItem(), "sideDownloads")->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(desk->property("idle").toBool(), 8000);
+        QCOMPARE(desk->property("finished").toInt(), 1);
+        QCOMPARE(told(), QString());
+        QVariant kept;
+        QMetaObject::invokeMethod(app.window, "kept", Q_RETURN_ARG(QVariant, kept), Q_ARG(QVariant, row));
+        QVERIFY(kept.toString().endsWith("e.mp3"));
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+    }
+
+    // The empty list leads on to the servers, also with the mouse and more than once.
+    void theEmptyListLeadsOn() {
+        Stage app;
+        QVERIFY(app.ready());
+        app.window->resize(1300, 800);
+        // Settings last from one test to the next.
+        qInfo() << "left by others:" << app.window->property("pending").toList().size() << app.backend.get("downloads", "").toString();
+        app.window->setProperty("pending", QStringList{});
+        auto *jobs = app.window->findChild<QObject *>("jobs"), *sheet = app.window->findChild<QObject *>("serverSheet");
+        for (int i = 0; i < 3; ++i) {
+            QTest::keyClick(app.window, Qt::Key_D, Qt::ControlModifier | Qt::ShiftModifier);
+            QTRY_VERIFY(jobs->property("opened").toBool());
+            QTest::qWait(300);
+            auto *button = item(app.window->contentItem(), "downloadsServers");
+            QVERIFY2(button->isVisible(), qPrintable(app.window->property("pending").toStringList().join(' ') + app.backend.get("downloads", "").toString()));
+            press(button);
+            QTRY_VERIFY(sheet->property("opened").toBool() && !jobs->property("visible").toBool());
+            QTest::qWait(300);
+            QVERIFY(sheet->property("visible").toBool());
+            QTest::keyClick(app.window, Qt::Key_Escape);
+            QTRY_VERIFY(!sheet->property("visible").toBool());
+        }
+        QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
+    }
+
+    // A server that lets in one at a time still gives all, and a queue that was cut off goes on.
+    void aNarrowServerGivesAll() {
+        Web web;
+        web.crowd = 1;
+        QVariantList rows;
+        for (const char *name : {"A", "B", "C", "D"}) {
+            const QString path = QString("/%1.txt").arg(name);
+            web.pages[path] = QByteArray(200000, name[0]);
+            web.slow[path] = 700;
+            rows << QVariantMap{{"name", path.mid(1)}, {"url", web.url + path}, {"folder", false}, {"size", 30000000}, {"time", 0}, {"exact", false}, {"link", false}};
+        }
+        for (auto &row : rows) { auto map = row.toMap(); map["size"] = 200000; row = map; }
+        QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/Bookiro/Servers").removeRecursively();
+        Stage app;
+        QVERIFY(app.ready());
+        app.window->setProperty("lookOnline", false);
+        auto *desk = app.window->findChild<QObject *>("serverDesk");
+        app.backend.save("downloadsPaused", false);
+        const QVariantMap server{{"id", "9"}, {"name", "One"}, {"url", web.url + "/"}, {"user", ""}, {"follow", QVariantList()}};
+        desk->setProperty("servers", QVariantList{server});
+        // As it was left the last time.
+        app.backend.save("downloads", QString::fromUtf8(QJsonDocument(QJsonArray{QJsonObject{{"server", QJsonObject{{"id", "9"}}}, {"name", "Some"}, {"files", QJsonArray::fromVariantList(rows)}}}).toJson()));
+        QMetaObject::invokeMethod(desk, "read");
+        QTRY_COMPARE_WITH_TIMEOUT(app.backend.library().size(), 4, 90000);
+        QTRY_VERIFY(desk->property("idle").toBool());
+        QCOMPARE(desk->property("broken").toInt(), 0);
+        QCOMPARE(web.busiest, 1);
         QVERIFY2(app.warnings.isEmpty(), qPrintable(app.warnings.join('\n')));
         desk->setProperty("servers", QVariantList());
         app.backend.save("servers", "[]");
@@ -6371,7 +6630,7 @@ private slots:
         auto *hall = within("serverFolder");
         while (hall && !hall->property("question").isValid()) hall = hall->parentItem();
         QVERIFY(hall);
-        QTRY_VERIFY(desk->property("now").isNull());
+        QTRY_VERIFY(desk->property("idle").toBool());
         QTest::qWait(600);
         hall->setProperty("question", QVariantMap{{"ask", "key"}, {"detail", "bXSqhtCq06zGzu1Vh0EmhuWrmyiBWt7xc9dr865pvro="}, {"server", QVariantMap{{"url", web.url}}}});
         QTRY_VERIFY(within("serverTrust")->isVisible());
@@ -6806,7 +7065,7 @@ private:
     static const QStringList &places() {
         static const QStringList all{"home", "books grid", "books list", "audio grid", "audio list", "podcasts", "search", "nothing found", "all done", "settings", "transfers", "note", "bar", "playing", "playing marks",
             "read scroll", "read book", "read comic", "contents", "bookmarks", "type", "type comic", "full page",
-            "help", "link 0", "link 1", "link 2", "choices", "server form", "servers", "server folder", "finder", "consent", "torrents", "jobs", "jobs paused", "restore", "details", "lookup",
+            "help", "link 0", "link 1", "link 2", "choices", "server form", "servers", "server folder", "finder", "consent", "no downloads", "queue", "jobs", "jobs paused", "restore", "details", "lookup",
             "menu book", "menu episode", "menu add", "menu speed", "menu sleep", "sort",
             "welcome 0", "welcome 1", "welcome 2", "welcome 3", "welcome 4", "welcome 5"};
         return all;
@@ -6881,6 +7140,10 @@ private:
             w->setProperty(name, value);
         auto *search = item(window->contentItem(), "search");
         search->setProperty("text", "");
+        auto *queue = w->findChild<QObject *>("serverDesk");
+        QMetaObject::invokeMethod(queue, "stop");
+        QMetaObject::invokeMethod(queue, "clear");
+        queue->setProperty("paused", false);
         const auto rows = app.backend.library();
         const auto row = [&](const QString &title) { for (const auto &each : rows) if (each.toMap()["key"].toString().endsWith(title, Qt::CaseInsensitive) || each.toMap()["title"] == title) return each; return QVariant(); };
         app.backend.rename(row("novel.txt").toMap()["key"].toString(), "Novel", "Someone");
@@ -6912,7 +7175,7 @@ private:
             w->setProperty("pending", QVariantList{"magnet:?xt=urn:btih:0123456789"});
             w->setProperty("activity", QVariantList{row("Novel").toMap()["key"]});
             if (place == "jobs") run(app, "runNext");
-            return place == "transfers" ? settled() : dialog("Transfers") && settled();
+            return place == "transfers" ? settled() : (run(app, "showDownloads"), settled());
         }
         if (place == "note") { w->setProperty("activity", QVariantList{row("talk/2.wav").toMap()["key"]}); run(app, "setFinished", row("Novel"), true); return settled(); }
         if (place == "bar") return play() && settled();
@@ -6954,8 +7217,7 @@ private:
         }
         if (place == "help") return dialog("Keyboard shortcuts") && settled();
         if (place.startsWith("link")) {
-            if (!dialog("Subscribe or download") || !settled()) return false;
-            for (const auto &each : controls(app)) if (each.kind == "list") each.item->setProperty("currentIndex", place.right(1).toInt());
+            run(app, "askFor", place.right(1).toInt());
             return settled();
         }
         if (place.startsWith("server")) {
@@ -6983,7 +7245,17 @@ private:
             return QTest::qWaitFor([&] { return front(window) != window->contentItem(); }, 4000) && settled();
         }
         if (place == "consent") { titled(app, "Start BitTorrent?")->setProperty("src", "magnet:?xt=urn:btih:0123456789"); return dialog("Start BitTorrent?") && settled(); }
-        if (place == "torrents") return dialog("BitTorrent") && settled();
+        if (place == "queue") {
+            auto *desk = w->findChild<QObject *>("serverDesk");
+            desk->setProperty("paused", true);
+            const QVariantMap nas{{"id", "1"}, {"name", "NAS"}, {"url", "ftp://nas/"}, {"user", "ole"}, {"follow", QVariantList()}};
+            QVariantList rows;
+            for (const char *name : {"One.epub", "Two.epub"}) rows << QVariantMap{{"name", name}, {"url", QString("ftp://nas/") + name}, {"folder", false}, {"size", 5000}, {"time", 0}};
+            QMetaObject::invokeMethod(desk, "grab", Q_ARG(QVariant, nas), Q_ARG(QVariant, rows), Q_ARG(QVariant, ""));
+            run(app, "showDownloads");
+            return settled();
+        }
+        if (place == "no downloads") { run(app, "showDownloads"); return settled(); }
         if (place == "restore") { titled(app, "Import Bookiro backup?")->setProperty("sourcePath", "/x/backup.zip"); return dialog("Import Bookiro backup?") && settled(); }
         if (place == "details") { run(app, "editDetails", row("Novel")); return settled(); }
         if (place == "lookup") {
@@ -7065,6 +7337,7 @@ private:
             {"server folder", "button Change the order", "changes", ""},
             {"server folder", "(row|button) Sound.*", "asks browse", ""},
             {"server folder", "(row|button) Book.epub.*", "asks grab", ""},
+            {"server folder", "button Get all in this folder", "asks survey", ""},
             {"server folder", "button Get.*", "asks grab", ""},
             {"server folder", "button New books here come by themselves", "asks survey", ""},
             {"server folder", "check Select .*", "sees Get 1 selected", ""},
@@ -7084,7 +7357,18 @@ private:
             {"contents", "row in side#1", "on", ""},
             {"bookmarks", "row in side", "back", ""},
             {"playing.*", "list Chapters", "sheet First", ""},
-            {"link 2", "list .*", "sheet Search Apple Podcasts", ""},
+            {"link 0", "button Link", "-", "what is chosen"}, {"link 1", "button Podcast", "-", "what is chosen"}, {"link 2", "button Book catalog", "-", "what is chosen"},
+            {"link.*", "button Link", "sheet Add a link", ""},
+            {"link.*", "button Podcast", "sheet Find a podcast", ""},
+            {"link.*", "button Book catalog", "sheet Open a book catalog", ""},
+            // Downloads
+            {"queue", "button Resume the downloads", "asks grab", ""},
+            {"queue", "button Get this first", "changes", ""},
+            {"queue", "button Cancel", "changes", ""},
+            {"queue", "(row|button) (One|Two)\\.epub.*", "-", "goes first in line, which it may be"},
+            {"queue|jobs.*|no downloads", "button Close", "shut", ""},
+            {"queue|jobs.*|no downloads", "tap in Downloads.*", "-", "what lies behind the list"},
+            {"no downloads", "button Browse a server", "gone Browse a server", ""},
             {"welcome 1", "button Mark", "-", "the page that is shown"},
             {"welcome 0", "button Read", "-", "the page that is shown"},
             {"welcome 1", "button Page color 1", "changes", ""},
@@ -7108,7 +7392,7 @@ private:
             {".*", "button Audiobooks", "route=1", ""},
             {".*", "button Podcasts", "route=2", ""},
             {".*", "button Settings", "route=4", ""},
-            {".*", "button Add", "sheet Podcast, feed or link", ""},
+            {".*", "button Add", "sheet A feed, a magnet or a book on the web", ""},
             {".*", "button Compact( reader.*)?", "compact=true", ""},
             {".*", "button Expand.*", "compact=false", ""},
             {"playing.*", "button Close", "shut", ""},
@@ -7131,12 +7415,13 @@ private:
             {".*", "button Read on", "book *", ""},
             {"server folder", "line Change address or password", "sees Connect", ""},
             {"server folder", "line (Stop following its folders|Remove this server)", "-", "the menu closes over what it did"},
-            {".*", "button Servers", "sheet Add a server", ""},
+            {".*", "button Server", "sheet Add a server", ""},
+            {".*", "button Files", "file", ""},
+            {"home|note|bar|transfers|settings", "button Podcast", "sheet Find a podcast", ""},
+            {".*", "button Link", "sheet Add a link", ""},
             {"settings", "button Sync through a server", "sheet Add a server", ""},
-            {".*", "button BitTorrent", "sheet Paste magnet link", ""},
-            {".*", "button Sources", "sheet Subscribe or download", ""},
             {".*", "button Folder", "file", ""},
-            {".*", "button Transfers", "sheet BitTorrent|sheet No queued torrents", ""},
+            {".*", "button Downloads", "sheet BitTorrent|sheet Browse a server", ""},
             {".*", "button Resume", "asks torrent", ""},
             {".*", "button Remove from queue", "pending=[]", ""},
             {".*", "button Pause", "transfer=\"\"", ""},
@@ -7245,12 +7530,9 @@ private:
             {"consent", "button OK", "shut & asks torrent", ""},
             {"restore", "button OK", "shut & asks restore", ""},
             {".*", "button (OK|Cancel)", "shut", ""},
-            {"link.*", "list .*", "sheet Calibre", ""},
             {"details", "field Title", "-", "it has the keyboard from the start"},
             {".*", "field .*", "focus", ""},
             {"choices", "row .*#[01]", "shut & asks feed", ""},
-            {".*", "button Open torrent file", "shut & file", ""},
-            {".*", "button Paste magnet link", "sheet Subscribe or download", ""},
             {".*", "check Change only the cover", "checked", ""},
             {".*", "tap in onlyCover", "-", "the mark of the check box, which is pressed as a whole"},
             {".*", "button Found, Her", "shut & asks cover", ""},
@@ -7262,11 +7544,12 @@ private:
             {".*", "line Remove from library", "shelf 8", ""},
             {".*", "line Delete download", "sees could not be deleted", "the file here is not one that Bookiro has fetched"},
             {".*", "line Stop following Show", "shelf 7", ""},
-            {"menu add", "line (Add files|Folder)", "file", ""},
-            {"menu add", "line Podcast, feed or link", "sheet Subscribe or download", ""},
-            {"menu add", "line Browse a server", "sheet Add a server|sheet Servers|sheet NAS", ""},
-            {"menu add", "line BitTorrent", "sheet Paste magnet link", ""},
-            {"menu add", "line Transfers", "sheet No queued torrents", ""},
+            {"menu add", "line (Files|Folder)", "file", ""},
+            {"menu add", "line Link", "sheet Add a link", ""},
+            {"menu add", "line Podcast", "sheet Find a podcast", ""},
+            {"menu add", "line Book catalog", "sheet Open a book catalog", ""},
+            {"menu add", "line Server", "sheet Add a server|sheet Follow this folder|sheet Following this folder", ""},
+            {"menu add", "line Downloads", "sheet Nothing is being downloaded.*|sheet Browse a server", ""},
             // The introduction
             {"welcome.*", "button (Skip|Done)", "shut", ""},
             {"welcome.*", "button Mark", "step 1", ""}, {"welcome.*", "button Read", "step 0", ""}, {"welcome.*", "button Listen", "step 2", ""},
@@ -7667,7 +7950,7 @@ private slots:
                 if (view == "compact" && effect == "compact=true") effect = "compact=false";
                 if (effect == "-" || !QRegularExpression(only.section(" | ", 1)).match(key).hasMatch()) continue;
                 const bool look = how == "look", typed = !look && how != "mouse" && how != "touch";
-                if (typed && (key.startsWith("slider") || key.startsWith("area") || key.startsWith("tap") || key.startsWith("text") || key.startsWith("field") || key == "button More" || key == "button Get all in this folder")) continue; // the menu key does what More does
+                if (typed && (key.startsWith("slider") || key.startsWith("area") || key.startsWith("tap") || key.startsWith("text") || key.startsWith("field") || key == "button More" || key == "button Get all in this folder" || (place == "queue" && (key == "button Get this first" || key == "button Cancel")))) continue; // the menu key does what More does
                 if (!look) {
                     app.warnings.clear();
                     for (auto *each : app.window->findChildren<QObject *>()) if (chooser(each)) QMetaObject::invokeMethod(each, "close");

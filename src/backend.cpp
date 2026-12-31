@@ -206,9 +206,10 @@ void Backend::bring(const QStringList &paths) {
     else if (!paths.isEmpty()) run("scan", QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(paths)).toJson(QJsonDocument::Compact)));
 }
 
-void Backend::stop(const QString &op) {
+// The number of a job about a server, or what another one is about. Without it, all of that kind.
+void Backend::stop(const QString &op, const QString &id) {
     for (auto *process : findChildren<QProcess *>()) {
-        if (process->property("op") != op) continue;
+        if (process->property("op") != op || (!id.isEmpty() && process->property("id") != id)) continue;
         process->setProperty("cancel", true);
         stopWorker(process);
     }
@@ -244,7 +245,9 @@ void Backend::run(QString op, QString src, int page) {
     }
     if (op == "browse") stop(op);  // Only the last folder is waited for.
     const bool onServer = serverJobs.contains(op);
-    const auto told = onServer || op == "sync" ? QString{} : src;
+    // Its number is enough to know it by.
+    const auto told = onServer ? QString::number(QJsonDocument::fromJson(src.toUtf8()).object()["id"].toInt()) : op == "sync" ? QString{} : src;
+    process->setProperty("id", told);
     if (op == "read") {
         if (reader) {
             reader->setProperty("cancel", true);
@@ -299,7 +302,7 @@ void Backend::run(QString op, QString src, int page) {
         settle(op);
         process->deleteLater();
     });
-    if (!QStringList{"read", "sync", "chapters", "torrent", "services", "browse", "survey", "follow", "forget"}.contains(op)) {
+    if (!QStringList{"read", "sync", "chapters", "torrent", "services", "browse", "survey", "follow", "forget", "grab", "offline"}.contains(op)) {
         working.append(op);
         emit workingChanged();
     }

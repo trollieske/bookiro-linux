@@ -1447,14 +1447,17 @@ def discover(term):
             for item in items[:35] if web(item.get('feedUrl','')) and item.get('collectionName')]
 
 
-def fetch(url, target):
+def fetch(url, target, watch=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     with download(url, 20) as response, tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as tmp:
+        total = response.length or -1
         try:
             while part := response.read(256*1024):
                 if tmp.tell()+len(part)>2*1024*MB:
                     raise ValueError('File too large')
                 tmp.write(part)
+                if watch:
+                    watch(tmp.tell(), total)
             if response.length:
                 raise ValueError('The connection was lost')
             tmp.flush()
@@ -2003,7 +2006,14 @@ def main(job):
     elif op == 'offline':
         entry = json.loads(src)
         target = Path(job['downloads']) / 'Podcasts' / (digest(entry['key'])+'.audio')
-        fetch(entry['source'],target)
+        begun, told = time.monotonic(), 0
+
+        def watch(size, total):
+            nonlocal told
+            if time.monotonic() - told > .4:
+                told = time.monotonic()
+                emit(url=entry['key'], bytes=size, size=total, rate=round(size / max(.5, told - begun)))
+        fetch(entry['source'], target, watch)
         emit(offline=target.as_uri(),key=entry['key'])
     elif op == 'lookup':
         entry = json.loads(src)

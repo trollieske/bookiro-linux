@@ -251,7 +251,7 @@ ApplicationWindow {
             return looking ? qsTr("Looking up %1 of %2").arg(looking.found).arg(looking.total) : qsTr("Searching…");
         if (op === "lookup")
             return qsTr("Searching…");
-        return ["offline", "acquire", "grab"].includes(op) ? qsTr("Downloading…") : qsTr("One moment…");
+        return op === "acquire" ? qsTr("Downloading…") : qsTr("One moment…");
     }
     // The speed is a habit, so it lasts.
     property real pace: Math.max(0.5, Math.min(3, Number(backend.get("pace", 1)) || 1))
@@ -620,12 +620,16 @@ ApplicationWindow {
             return qsTr("Yesterday");
         return then.toLocaleDateString(Qt.locale(translator.language), then.getFullYear() === now.getFullYear() ? qsTr("d MMM") : qsTr("d MMM yyyy"));
     }
+    function comingOf(row) {
+        const mark = depot.markOf(row.key);
+        return !mark || mark.state === "done" ? "" : mark.state === "fail" ? qsTr("The download failed") : mark.state === "wait" ? qsTr("Waiting") : mark.share > 0 ? qsTr("Downloading, %1 %").arg(Math.floor(mark.share * 100)) : qsTr("Downloading…");
+    }
     // The line below a title. An episode is chosen by its day and its length.
     function aboutOf(row) {
         if (row.kind !== 2)
             return row.author;
         const tick = revision;
-        return [row.date ? dayOf(row.date) : "", row.length ? span(row.length) : "", kept(row) ? qsTr("Downloaded") : "", onlyFeed && !home ? "" : row.author].filter(part => part).join("  ·  ");
+        return [row.date ? dayOf(row.date) : "", row.length ? span(row.length) : "", kept(row) ? qsTr("Downloaded") : comingOf(row), onlyFeed && !home ? "" : row.author].filter(part => part).join("  ·  ");
     }
     function bed(pick) {
         sleepPick = pick;
@@ -1730,9 +1734,11 @@ ApplicationWindow {
                 return;
             }
             if (["browse", "survey", "grab", "follow", "forget"].includes(op)) {
-                depot.failed(op, reason);
+                depot.failed(op, reason, src);
                 return;
             }
+            if (op === "offline" && depot.episodeFailed(src, reason))
+                return;
             const show = op === "feed" ? shows.find(entry => entry.feed === src) : null;
             notify((show ? show.title + ": " : "") + Reasons.explain(reason));
             if (op === "torrent" && !tired.includes(src)) {
@@ -1773,6 +1779,10 @@ ApplicationWindow {
         function onResult(op, src, data) {
             if (data.id !== undefined) {
                 depot.told(op, data);
+                return;
+            }
+            if (op === "offline" && !data.offline) {
+                depot.episodeTold(src, data);
                 return;
             }
             if (data.nearby) {
@@ -1830,7 +1840,7 @@ ApplicationWindow {
             } else if (data.offline) {
                 backend.save("offline" + data.key, data.offline);
                 revision++;
-                notify(qsTr("Available offline"));
+                depot.episodeTold(src, data);
             } else if (data.rows) {
                 if (op === "torrent") {
                     forgetTransfer();
@@ -1967,7 +1977,10 @@ ApplicationWindow {
     }
     // A plain frame. The style draws its own with a shader, which leaves
     // nothing behind the text where graphics are rendered in software.
+    // Sheets that are open. A press with the other button goes through them.
+    property int covers: 0
     component Sheet: Dialog {
+        onVisibleChanged: covers += visible ? 1 : -1
         Overlay.modal: Shade { color: "#99000000" }
         background: Rectangle {
             color: win.color
@@ -2005,8 +2018,44 @@ ApplicationWindow {
     }
     // Enter chooses here too, not only the space bar.
     component MenuChoice: MenuItem {
+        id: entry
+        property string glyph: ""
+        property string about: ""
         Keys.onReturnPressed: click()
         Keys.onEnterPressed: click()
+        implicitHeight: about ? 58 : 46
+        Accessible.name: text
+        Accessible.description: about
+        contentItem: RowLayout {
+            spacing: 14
+            Text {
+                visible: !!entry.glyph
+                Layout.preferredWidth: 22
+                horizontalAlignment: Text.AlignHCenter
+                text: entry.glyph
+                textFormat: Text.PlainText
+                font.family: icons
+                font.pixelSize: 20
+                color: lime
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 1
+                Caption {
+                    Layout.fillWidth: true
+                    text: entry.text
+                    font.pixelSize: 15
+                    opacity: entry.enabled ? 1 : 0.5
+                }
+                Caption {
+                    visible: !!text
+                    Layout.fillWidth: true
+                    text: entry.about
+                    font.pixelSize: 12
+                    color: faint
+                }
+            }
+        }
     }
     Sheet {
         id: help
@@ -2031,7 +2080,7 @@ ApplicationWindow {
                 rowSpacing: 9
                 columnSpacing: 22
                 Repeater {
-                    model: ["Ctrl+M", qsTr("Compact reader"), "Ctrl+Alt+← → ↑ ↓", qsTr("Move the panel, Shift resizes it"), "Ctrl+Alt+Home", qsTr("Put the panel back"), "Ctrl+H", qsTr("Home"), "Ctrl+P", qsTr("Now playing"), "Ctrl+O", qsTr("Add files"), "Ctrl+Shift+O", qsTr("Folder"), "Ctrl+L", qsTr("Sources"), "Ctrl+Shift+L", qsTr("Servers"), "Ctrl+1 / 2 / 3", qsTr("Books") + " · " + qsTr("Audiobooks") + " · " + qsTr("Podcasts"), "Ctrl+F", qsTr("Search"), "Ctrl+G", qsTr("List") + " / " + qsTr("Grid"), "Delete", qsTr("Remove from library"), "Ctrl+Z", qsTr("Undo"), "Ctrl+D", qsTr("Bookmark or highlight"), "Ctrl+T / Ctrl+B", qsTr("Contents") + " · " + qsTr("Bookmarks"), "Ctrl+E", qsTr("Text and colors"), "←  →", qsTr("Previous or next page"), "Ctrl+Space", qsTr("Play or pause"), "Ctrl+J", qsTr("Extend the sleep timer"), "F11", qsTr("Full screen"), "Ctrl+Q", qsTr("Quit")]
+                    model: ["Ctrl+M", qsTr("Compact reader"), "Ctrl+Alt+← → ↑ ↓", qsTr("Move the panel, Shift resizes it"), "Ctrl+Alt+Home", qsTr("Put the panel back"), "Ctrl+H", qsTr("Home"), "Ctrl+P", qsTr("Now playing"), "Ctrl+O", qsTr("Add files"), "Ctrl+Shift+O", qsTr("Folder"), "Ctrl+L", qsTr("Add a link"), "Ctrl+Shift+L", qsTr("Servers"), "Ctrl+Shift+D", qsTr("Downloads"), "Ctrl+1 / 2 / 3", qsTr("Books") + " · " + qsTr("Audiobooks") + " · " + qsTr("Podcasts"), "Ctrl+F", qsTr("Search"), "Ctrl+G", qsTr("List") + " / " + qsTr("Grid"), "Delete", qsTr("Remove from library"), "Ctrl+Z", qsTr("Undo"), "Ctrl+D", qsTr("Bookmark or highlight"), "Ctrl+T / Ctrl+B", qsTr("Contents") + " · " + qsTr("Bookmarks"), "Ctrl+E", qsTr("Text and colors"), "←  →", qsTr("Previous or next page"), "Ctrl+Space", qsTr("Play or pause"), "Ctrl+J", qsTr("Extend the sleep timer"), "F11", qsTr("Full screen"), "Ctrl+Q", qsTr("Quit")]
                     Caption {
                         required property string modelData
                         required property int index
@@ -2146,15 +2195,21 @@ ApplicationWindow {
         modal: true
         anchors.centerIn: parent
         width: Math.min(520, stage.width - 40)
-        title: qsTr("Subscribe or download")
+        title: [qsTr("Add a link"), qsTr("Find a podcast"), qsTr("Open a book catalog")][method.currentIndex]
         standardButtons: Dialog.Ok | Dialog.Cancel
         onOpened: address.forceActiveFocus()
         contentItem: ColumnLayout {
             spacing: 14
-            ComboBox {
+            Choice {
                 id: method
+                property int currentIndex: 0
                 Layout.fillWidth: true
-                model: [qsTr("RSS, Atom or magnet link"), qsTr("Search Apple Podcasts"), "Calibre · OPDS"]
+                options: [qsTr("Link"), qsTr("Podcast"), qsTr("Book catalog")]
+                chosen: currentIndex
+                onPicked: index => {
+                    currentIndex = index;
+                    address.forceActiveFocus();
+                }
             }
             TextField {
                 id: address
@@ -2162,13 +2217,26 @@ ApplicationWindow {
                 placeholderText: method.currentIndex === 1 ? qsTr("Podcast name") : method.currentIndex === 2 ? "http://server:8080/opds" : "https://…"
                 onAccepted: link.accept()
             }
+            Caption {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+                font.pixelSize: 13
+                color: faint
+                text: [qsTr("Paste the address of a feed, a magnet, a book or audio file on the web, or a server such as ftp://nas.local"), qsTr("Searches Apple Podcasts. The address of a feed works too"), qsTr("The address of a Calibre library or another OPDS catalog")][method.currentIndex]
+            }
         }
         onAccepted: {
             let s = address.text.trim();
+            if (!s)
+                return;
             if (/^(ftps?|sftp|smb|davs?|webdavs?):/i.test(s))
                 browseServer(s);
             else if (method.currentIndex !== 2 && depot.isFile(s))
                 depot.grabLink(s);
+            else if (!method.currentIndex && !/[.:\/]/.test(s))
+                // Words are no address, but may be the name of a podcast.
+                backend.run("discover", s, 0);
             else if (/^magnet:/i.test(s) || method.currentIndex === 0 || (method.currentIndex === 1 && /^https?:\/\//i.test(s)))
                 // The search by name also takes the address of a feed.
                 followLink(s);
@@ -2199,6 +2267,13 @@ ApplicationWindow {
         if (url)
             servers.item.start(url);
     }
+    function openFetched(book) {
+        serverSheet.close();
+        openItem(book);
+    }
+    function showDownloads() {
+        jobs.open();
+    }
     // Made when it is first opened, and kept, so that it is where it was left.
     Sheet {
         id: serverSheet
@@ -2226,6 +2301,20 @@ ApplicationWindow {
         }
     }
     readonly property var serverDesk: depot
+    readonly property bool downloading: !depot.idle
+    // How it goes, in a line.
+    readonly property string downloadWords: {
+        if (depot.paused)
+            return qsTr("Paused") + "  ·  " + qsTr("%n left", "", depot.behind);
+        if (depot.resting)
+            return qsTr("The server doesn't answer. Trying again soon");
+        const parts = [depot.total > 1 ? qsTr("%1 of %2").arg(Math.min(depot.total, depot.finished + depot.broken + Math.max(1, depot.active))).arg(depot.total) : qsTr("Downloading…")];
+        if (depot.rate > 0)
+            parts.push(Qt.locale().formattedDataSize(depot.rate, 1, Locale.DataSizeTraditionalFormat) + "/s");
+        if (depot.share > 0)
+            parts.push(Math.floor(depot.share * 100) + " %");
+        return parts.join("  ·  ");
+    }
     Sheet {
         id: choices
         parent: stage
@@ -2520,70 +2609,25 @@ ApplicationWindow {
     }
 
     Sheet {
-        id: torrentMenu
-        parent: stage
-        modal: true
-        anchors.centerIn: parent
-        width: Math.min(410, stage.width - 32)
-        title: "BitTorrent"
-        contentItem: ColumnLayout {
-            Action {
-                text: qsTr("Open torrent file")
-                onClicked: {
-                    torrentMenu.close();
-                    files.open();
-                }
-            }
-            Action {
-                text: qsTr("Paste magnet link")
-                onClicked: {
-                    torrentMenu.close();
-                    method.currentIndex = 0;
-                    link.open();
-                }
-            }
-        }
-    }
-    Sheet {
         id: jobs
         objectName: "jobs"
         parent: stage
         modal: true
         anchors.centerIn: parent
-        width: Math.min(480, stage.width - 32)
-        title: qsTr("Transfers")
-        contentItem: ColumnLayout {
-            Caption {
-                Layout.fillWidth: true
-                text: pending.length ? "BitTorrent   " + pending.length + "    " + transfer : qsTr("No queued torrents")
-            }
-            ListView {
-                Layout.preferredHeight: Math.min(220, contentHeight)
-                Layout.fillWidth: true
-                clip: true
-                model: pending
-                delegate: Caption {
-                    required property string modelData
-                    width: ListView.view.width
-                    text: modelData.startsWith("magnet:") ? "Magnet · " + modelData.slice(20, 40) : modelData.split("/").pop()
-                    height: 30
-                }
-            }
-            Action {
-                visible: pending.length > 0
-                text: transfer ? qsTr("Pause") : qsTr("Resume")
-                onClicked: {
-                    if (transfer)
-                        backend.stopTransfer();
-                    else
-                        runNext();
-                }
-            }
-            Action {
-                objectName: "dropTransfer"
-                visible: pending.length > 0 && !transfer
-                text: qsTr("Remove from queue")
-                onClicked: forgetTransfer()
+        width: Math.min(620, stage.width - (narrow ? 12 : 48))
+        height: Math.min(implicitHeight, 680, stage.height - (narrow ? 12 : 48))
+        padding: narrow ? 8 : 16
+        onAboutToShow: pile.active = true
+        onOpened: pile.item.settle()
+        contentItem: Loader {
+            id: pile
+            active: false
+            focus: true
+            sourceComponent: Downloads {
+                app: win
+                desk: win.serverDesk
+                focus: true
+                onCloseRequested: jobs.close()
             }
         }
     }
@@ -2691,6 +2735,7 @@ ApplicationWindow {
         TapHandler {
             acceptedButtons: Qt.RightButton
             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus // a finger has no buttons, and would always ask
+            enabled: !covers
             onTapped: point => ask(entryButton.row, entryButton, point.position.x, point.position.y)
         }
         Glyph {
@@ -2869,6 +2914,7 @@ ApplicationWindow {
         property string trailing: ""
         property bool chosen: false
         property bool framed: false
+        property real share: 0
         Layout.fillWidth: true
         implicitHeight: wide ? 46 : 60
         padding: 0
@@ -2879,6 +2925,14 @@ ApplicationWindow {
             radius: Math.min(8, theme.radius + 4)
             color: sideItem.chosen ? Qt.alpha(lime, 0.13) : sideItem.hovered || sideItem.down ? Qt.alpha(ink, 0.07) : "transparent"
             border.color: sideItem.visualFocus ? lime : sideItem.framed ? line : "transparent"
+            Rectangle {
+                visible: sideItem.share > 0
+                anchors { left: parent.left; bottom: parent.bottom; leftMargin: 6 }
+                width: (parent.width - 12) * sideItem.share
+                height: 3
+                radius: 1.5
+                color: lime
+            }
         }
         contentItem: Item {
             Text {
@@ -3042,8 +3096,9 @@ ApplicationWindow {
             }
             Offer {
                 visible: !itemMenu.episode || (revision >= 0 && !kept(itemMenu.row))
-                text: itemMenu.episode ? qsTr("Download episode") : qsTr("Find title and cover online…")
-                onTriggered: itemMenu.episode ? backend.run("offline", JSON.stringify(itemMenu.row), 0) : lookUp(itemMenu.row)
+                readonly property bool coming: itemMenu.episode && ["wait", "run"].includes(depot.markOf(itemMenu.row.key)?.state)
+                text: coming ? qsTr("Cancel the download") : itemMenu.episode ? qsTr("Download episode") : qsTr("Find title and cover online…")
+                onTriggered: coming ? depot.dropFile(itemMenu.row.key) : itemMenu.episode ? depot.episode(itemMenu.row) : lookUp(itemMenu.row)
             }
             Offer {
                 visible: itemMenu.episode && revision >= 0 && !!kept(itemMenu.row)
@@ -3299,26 +3354,29 @@ ApplicationWindow {
         id: addMaker
         Choices {
             parent: stage
-            width: 300
-            MenuChoice { text: qsTr("Add files"); onTriggered: files.open() }
-            MenuChoice { text: qsTr("Folder"); onTriggered: folder.open() }
+            objectName: "addMenu"
+            width: Math.min(340, stage.width - 24)
+            MenuChoice { glyph: "\u{F0224}"; text: qsTr("Files"); about: qsTr("Books, audio, a torrent or a backup"); onTriggered: files.open() }
+            MenuChoice { glyph: "\u{F024B}"; text: qsTr("Folder"); about: qsTr("With all that is in it"); onTriggered: folder.open() }
             MenuSeparator {}
-            MenuChoice {
-                text: qsTr("Podcast, feed or link")
-                onTriggered: {
-                    method.currentIndex = 0;
-                    link.open();
-                }
-            }
             MenuChoice {
                 objectName: "addServers"
-                text: qsTr("Browse a server")
+                glyph: "\u{F048B}"
+                text: qsTr("Server")
+                about: depot.servers.length ? depot.servers.slice(0, 3).map(server => server.name).join(", ") : qsTr("FTP, NAS, Windows share or WebDAV")
                 onTriggered: browseServer("")
             }
-            MenuChoice { text: "BitTorrent"; onTriggered: torrentMenu.open() }
+            MenuChoice { glyph: "\u{F0994}"; text: qsTr("Podcast"); about: qsTr("Search by name"); onTriggered: askFor(1) }
+            MenuChoice { glyph: "\u{F0337}"; text: qsTr("Link"); about: qsTr("A feed, a magnet or a book on the web"); onTriggered: askFor(0) }
+            MenuChoice { glyph: "\u{F0331}"; text: qsTr("Book catalog"); about: "Calibre · OPDS"; onTriggered: askFor(2) }
             MenuSeparator {}
-            MenuChoice { text: qsTr("Transfers"); onTriggered: jobs.open() }
+            MenuChoice { glyph: "\u{F01DA}"; text: qsTr("Downloads"); about: downloading ? downloadWords : ""; onTriggered: jobs.open() }
         }
+    }
+    // 0 a link, 1 a podcast by name, 2 a catalog
+    function askFor(what) {
+        method.currentIndex = what;
+        link.open();
     }
     // One setting: what it is, what it does, and what it is set to.
     component Setting: AbstractButton {
@@ -3553,7 +3611,7 @@ ApplicationWindow {
         Shortcut {
             context: Qt.WindowShortcut
             sequence: "Escape"
-            enabled: compact && !book && !search.activeFocus && !nowPlaying.visible && !jobs.visible && !torrentMenu.visible && !link.visible && !help.visible && !choices.visible && !consent.visible
+            enabled: compact && !book && !search.activeFocus && !nowPlaying.visible && !jobs.visible && !link.visible && !help.visible && !choices.visible && !consent.visible
             onActivated: hidePanel()
         }
         Shortcut {
@@ -3598,6 +3656,11 @@ ApplicationWindow {
             context: Qt.WindowShortcut
             sequence: "Ctrl+Shift+L"
             onActivated: browseServer("")
+        }
+        Shortcut {
+            context: Qt.WindowShortcut
+            sequence: "Ctrl+Shift+D"
+            onActivated: jobs.visible ? jobs.close() : jobs.open()
         }
         Shortcut {
             context: Qt.WindowShortcut
@@ -3880,18 +3943,13 @@ ApplicationWindow {
                             text: busy
                         }
                         SideItem {
-                            objectName: "sideServer"
-                            visible: !!depot.now
-                            glyph: "\u{F048B}"
-                            text: depot.now?.count > 1 ? qsTr("%1 of %2").arg(depot.now.number).arg(depot.now.count) : qsTr("Servers")
-                            trailing: depot.now?.total ? Math.floor(100 * depot.now.bytes / depot.now.total) + "%" : ""
-                            onClicked: browseServer("")
-                        }
-                        SideItem {
-                            visible: pending.length > 0
-                            glyph: "󰇚"
-                            text: qsTr("Transfers")
-                            trailing: transfer.split(" ")[0]
+                            objectName: "sideDownloads"
+                            visible: downloading || depot.line.count > 0 || pending.length > 0
+                            glyph: downloading || !depot.line.count ? "\u{F01DA}" : depot.broken ? "\u{F0026}" : "\u{F012C}"
+                            text: wide || !downloading ? qsTr("Downloads") : depot.paused ? qsTr("Paused") : Math.floor(depot.share * 100) + " %"
+                            trailing: !downloading ? depot.broken || transfer.split(" ")[0] : depot.paused ? qsTr("Paused") : Math.floor(depot.share * 100) + " %"
+                            share: downloading ? depot.share : 0
+                            Accessible.description: downloadWords
                             onClicked: jobs.open()
                         }
                         SideItem {
@@ -4282,7 +4340,7 @@ ApplicationWindow {
                             }
                             Kicker {
                                 visible: narrow
-                                text: qsTr("Sources and tools")
+                                text: qsTr("Add")
                             }
                             GridLayout {
                                 visible: narrow
@@ -4291,30 +4349,21 @@ ApplicationWindow {
                                 columnSpacing: 10
                                 rowSpacing: 9
                                 Repeater {
-                                    model: [qsTr("Servers"), "BitTorrent", qsTr("Add files"), qsTr("Sources"), qsTr("Folder"), qsTr("Transfers")]
+                                    model: [
+                                        { glyph: "\u{F0224}", text: qsTr("Files"), run: () => files.open() },
+                                        { glyph: "\u{F024B}", text: qsTr("Folder"), run: () => folder.open() },
+                                        { glyph: "\u{F048B}", text: qsTr("Server"), run: () => browseServer("") },
+                                        { glyph: "\u{F0994}", text: qsTr("Podcast"), run: () => askFor(1) },
+                                        { glyph: "\u{F0337}", text: qsTr("Link"), run: () => askFor(0) },
+                                        { glyph: "\u{F01DA}", text: qsTr("Downloads"), run: () => jobs.open() }
+                                    ]
                                     Tile {
-                                        required property int index
-                                        required property string modelData
+                                        required property var modelData
                                         Layout.fillWidth: true
                                         Layout.preferredWidth: 1
-                                        glyph: ["󰒋", "", "", "", "", ""][index]
-                                        text: modelData
-                                        onClicked: {
-                                            if (index === 2)
-                                                files.open();
-                                            else if (index === 4)
-                                                folder.open();
-                                            else if (index === 5)
-                                                jobs.open();
-                                            else if (index === 1)
-                                                torrentMenu.open();
-                                            else if (index === 0)
-                                                browseServer("");
-                                            else {
-                                                method.currentIndex = 0;
-                                                link.open();
-                                            }
-                                        }
+                                        glyph: modelData.glyph
+                                        text: modelData.text
+                                        onClicked: modelData.run()
                                     }
                                 }
                             }
@@ -5408,6 +5457,45 @@ ApplicationWindow {
                     }
                 }
             }
+            // Where there is no sidebar to tell of it.
+            AbstractButton {
+                id: strip
+                objectName: "downloadStrip"
+                visible: !book && narrow && (downloading || depot.broken > 0)
+                Layout.fillWidth: true
+                implicitHeight: 44
+                hoverEnabled: true
+                Accessible.name: qsTr("Downloads") + ", " + downloadWords
+                Keys.onReturnPressed: click()
+                onClicked: jobs.open()
+                background: Rectangle {
+                    color: strip.hovered || strip.visualFocus ? Qt.alpha(lime, 0.1) : surface
+                    Rectangle { width: parent.width; height: 1; color: line }
+                    Rectangle { width: parent.width * depot.share; height: 2; color: lime }
+                }
+                contentItem: RowLayout {
+                    spacing: 10
+                    Text {
+                        Layout.leftMargin: 16
+                        text: downloading ? "\u{F01DA}" : "\u{F0026}"
+                        textFormat: Text.PlainText
+                        font.family: icons
+                        font.pixelSize: 18
+                        color: lime
+                    }
+                    Caption {
+                        Layout.fillWidth: true
+                        text: downloading ? downloadWords : qsTr("%n downloads failed", "", depot.broken)
+                        font.pixelSize: 13
+                    }
+                    Caption {
+                        Layout.rightMargin: 16
+                        text: "›"
+                        color: faint
+                        font.pixelSize: 18
+                    }
+                }
+            }
             Rectangle {
                 objectName: "bottomBar"
                 visible: !book && narrow
@@ -5480,7 +5568,7 @@ ApplicationWindow {
         // A passing note never moves what is being read.
         Rectangle {
             visible: !!message
-            anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: !track ? 84 : narrow ? 188 : 128 }
+            anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: (!track ? 84 : narrow ? 188 : 128) + (strip.visible ? strip.height : 0) }
             width: Math.min(stage.width - 32, note.implicitWidth + 36)
             height: note.height + 24
             radius: Math.min(8, theme.radius + 4)
