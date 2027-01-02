@@ -1448,6 +1448,7 @@ def discover(term):
 
 
 def fetch(url, target, watch=None):
+    import shutil
     target.parent.mkdir(parents=True, exist_ok=True)
     with download(url, 20) as response, tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as tmp:
         total = response.length or -1
@@ -1455,6 +1456,8 @@ def fetch(url, target, watch=None):
             while part := response.read(256*1024):
                 if tmp.tell()+len(part)>2*1024*MB:
                     raise ValueError('File too large')
+                if max(len(part), total-tmp.tell()) > shutil.disk_usage(target.parent).free - TORRENT_ROOM//2:
+                    raise ValueError('Not enough room for this transfer')
                 tmp.write(part)
                 if watch:
                     watch(tmp.tell(), total)

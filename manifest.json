@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.trollieske.bookiro",
   "name": "Bookiro",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "author": "trollieske",
   "description": "Open your Bookiro library and control audiobook and podcast playback.",
   "kinds": ["bar-widget"],

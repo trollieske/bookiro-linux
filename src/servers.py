@@ -6,7 +6,9 @@ never as an argument, which others on the machine could read.
 """
 import fcntl
 import ipaddress
+import resource
 import shutil
+import signal
 import socket
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
@@ -24,6 +26,9 @@ LISTED = 8 * MB
 # The largest file, the room left on the disk, and tries for a file whose connection breaks.
 LARGEST = 4 * 1024 * MB
 ROOM = 1024 * MB
+# The largest cover, and the largest file of positions from another machine.
+JACKET = 12 * MB
+PLACES = 32 * MB
 TRIES = 3
 JACKETS = ('cover.jpg', 'folder.jpg', 'cover.jpeg', 'folder.jpeg')
 # curl's exit codes. The first are about the connection and may pass.
@@ -160,7 +165,14 @@ class Server:
             lines += [f'hostpubsha256 = "{self.pin}"'] if self.pin else []
         return lines
 
-    def curl(self, lines, size=LISTED, limit=100, watch=None):
+    @staticmethod
+    def cap(proc, most):
+        """No file it writes gets larger than this. The kernel sees to it, whatever the server says or sends.
+        Called before the program has been told what to fetch."""
+        with suppress(ProcessLookupError):
+            resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, (most, most))
+
+    def curl(self, lines, size=LISTED, limit=100, watch=None, most=LISTED):
         """What curl writes. watch is called now and then while it works, and then only it limits the time."""
         late = Event()
         with tempfile.TemporaryFile() as told:
@@ -170,6 +182,7 @@ class Server:
                 if not watch:
                     clock.start()
                 try:
+                    self.cap(proc, most)
                     with suppress(BrokenPipeError):
                         proc.stdin.write(('\n'.join(self.setup() + lines) + '\n').encode())
                         proc.stdin.close()
@@ -183,6 +196,8 @@ class Server:
                     proc.kill()
             if late.is_set():
                 raise Refused(28)
+            if proc.returncode == -signal.SIGXFSZ:
+                raise ValueError('File too large')
             if proc.returncode:
                 told.seek(0)
                 words = told.read(4000).decode(errors='replace').strip()
@@ -199,7 +214,7 @@ class Server:
             raise ValueError('The name of this file can\'t be used')
         return share, rest.replace('/', '\\')
 
-    def smb(self, target, order=None, limit=100, watch=None):
+    def smb(self, target, order=None, limit=100, watch=None, most=64 * MB):
         # Few have a smb.conf, and without one smbclient won't start.
         command = ['smbclient', '-s', '/dev/null', '-p', str(self.port), '-t', '30']
         env = os.environ | dict(LC_ALL='C.UTF-8', USER=self.user or 'guest', PASSWD=self.secret)
@@ -214,6 +229,7 @@ class Server:
             if not watch:
                 clock.start()
             try:
+                self.cap(proc, most)
                 with suppress(BrokenPipeError):
                     proc.stdin.write(''.join(line + '\n' for line in order or []).encode())
                     proc.stdin.close()
@@ -227,6 +243,8 @@ class Server:
                 proc.kill()
         if late.is_set():
             raise Refused(28)
+        if proc.returncode == -signal.SIGXFSZ:
+            raise ValueError('File too large')
         # The names of files are set in, and a share has bars around it.
         wrong = re.search(r'^(?!  )[^|\n]*?NT_STATUS_(\w+)', data, re.M)
         if wrong:
@@ -399,21 +417,34 @@ class Server:
 
     # Files
 
-    def fetch(self, row, target, watch):
-        """One file, going on from where an earlier try ended."""
+    def fetch(self, row, target, watch, most=LARGEST):
+        """One file, going on from where an earlier try ended. It is stopped at most bytes, and while there still is room on the disk."""
         had = target.stat().st_size if target.exists() else 0
         if row['size'] >= 0 and had > row['size']:
             os.truncate(target, 0)
             had = 0
         if had and had == row['size']:
             return
+        if max(row['size'], had) > most:
+            raise ValueError('File too large')
+        room = shutil.disk_usage(target.parent).free - ROOM // 2
+        if max(1, row['size'] - had) > room:
+            raise ValueError('Not enough room for this transfer')
+        try:
+            self.bring(row, target, had, watch, min(most, had + room))
+        except (Refused, ValueError) as error:
+            if had + room < most and (getattr(error, 'code', 0) == 63 or 'large' in str(error)):
+                raise ValueError('Not enough room for this transfer') from None
+            raise
+
+    def bring(self, row, target, had, watch, most):
         if self.scheme == 'smb':
             share, path = self.share(row['url'])
             if not path or '"' in str(target):
                 raise ValueError('The name of this file can\'t be used')
-            self.smb(share, [f'{"reget" if had else "get"} "{path}" "{target}"'], watch=watch)
+            self.smb(share, [f'{"reget" if had else "get"} "{path}" "{target}"'], watch=watch, most=most)
             return
-        lines = ['url = ' + json.dumps(row['url']), 'output = ' + json.dumps(str(target), ensure_ascii=False), f'max-filesize = {LARGEST}']
+        lines = ['url = ' + json.dumps(row['url']), 'output = ' + json.dumps(str(target), ensure_ascii=False), f'max-filesize = {most}']
         with tempfile.NamedTemporaryFile() as head:
             if row['size'] < 0 and self.scheme in ('http', 'https'):
                 # A page that lists files seldom tells how large they are, but the answer does.
@@ -430,13 +461,13 @@ class Server:
                     inner()
             self.length = -1
             try:
-                self.curl(lines + ([f'continue-at = {had}'] if had else []), watch=watch)
+                self.curl(lines + ([f'continue-at = {had}'] if had else []), watch=watch, most=most)
             except Refused as error:
                 if not had or error.code not in (31, 33, 36) and error.status != 416:
                     raise
                 os.truncate(target, 0)  # It can't go on from there.
                 self.length = -1
-                self.curl(lines, watch=watch)
+                self.curl(lines, watch=watch, most=most)
 
     def send(self, file, url):
         if self.scheme == 'smb':
@@ -654,7 +685,7 @@ def wanted(files):
     jackets = {}
     for row in files:
         folder = row['url'].rpartition('/')[0]
-        if row['name'].lower() in JACKETS and row['size'] < 12 * MB:
+        if row['name'].lower() in JACKETS and row['size'] < JACKET:
             best = jackets.get(folder)
             if not best or JACKETS.index(row['name'].lower()) < JACKETS.index(best['name'].lower()):
                 jackets[folder] = row
@@ -667,7 +698,8 @@ def wanted(files):
 def gather(server, shelves, rows, cache, tell):
     """Fetches files one by one, and tells how it goes with each. A bad one doesn't stop the rest."""
     shelves.folder.mkdir(parents=True, exist_ok=True)
-    if sum(max(0, row['size']) for row in rows) > shutil.disk_usage(shelves.folder).free - ROOM:
+    jackets = {row['cover']['url']: row['cover'] for row in rows if row.get('cover')}
+    if sum(max(0, row['size']) for row in [*rows, *jackets.values()]) > shutil.disk_usage(shelves.folder).free - ROOM:
         raise ValueError('Not enough room for this transfer')
     partial = shelves.folder / '.partial'
     for old in partial.glob('*'):
@@ -675,7 +707,7 @@ def gather(server, shelves, rows, cache, tell):
         with suppress(OSError):
             if time.time() - old.stat().st_mtime > 7 * 86400:
                 old.unlink()
-    ready, given, jackets = [], 0, set()
+    ready, given = [], 0
 
     def give(all_of_it=False):
         # Shown as they come, but not one by one, as each time redraws the library.
@@ -693,7 +725,7 @@ def gather(server, shelves, rows, cache, tell):
             tell(rows=books)
             ready, given = [], time.monotonic()
 
-    def bring(row, target, quiet=False):
+    def bring(row, target, most=LARGEST, quiet=False):
         tmp = partial / digest(f'{row["url"]}\n{row["size"]}\n{row["time"] if row["exact"] else 0}')
         with shelves.alone():
             partial.mkdir(exist_ok=True)
@@ -707,29 +739,35 @@ def gather(server, shelves, rows, cache, tell):
 
             def watch():
                 nonlocal told
-                if quiet or time.monotonic() - told < .4:
+                if time.monotonic() - told < .4:
                     return
                 told = time.monotonic()
                 size = tmp.stat().st_size if tmp.exists() else 0
-                if size > LARGEST:
+                if size > most:
                     raise ValueError('File too large')
                 if shutil.disk_usage(shelves.folder).free < ROOM // 2:
                     raise ValueError('Not enough room for this transfer')
+                if quiet:
+                    return
                 tell(url=row['url'], bytes=size, size=row['size'] if row['size'] >= 0 else server.length, rate=round(max(0, size - start) / max(.5, told - begun)))
-            watch()
             for attempt in range(TRIES):
                 try:
-                    server.fetch(row, tmp, watch)
+                    watch()
+                    server.fetch(row, tmp, watch, most)
                     size = tmp.stat().st_size if tmp.exists() else -1
                     if size < 0 or row['size'] >= 0 and size != row['size']:
                         raise Refused(18)  # Cut short, or still on its way to the server.
                     break
                 except Refused as error:
                     if error.code not in BROKEN + AWAY or attempt == TRIES - 1:
-                        if not tmp.stat().st_size:
+                        if error.code == 63 or not tmp.stat().st_size:
                             tmp.unlink()  # Nothing to go on with.
                         raise
                     time.sleep(attempt + 1)
+                except ValueError:
+                    # Too large, or the disk is full. What came of it is not left to fill it.
+                    tmp.unlink(missing_ok=True)
+                    raise
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(tmp, target)
             if row['time']:
@@ -739,12 +777,16 @@ def gather(server, shelves, rows, cache, tell):
         for row in rows:
             target = shelves.place(row['url'])
             jacket = row.get('cover')
-            if jacket and jacket['url'] not in jackets and server.owns(jacket['url']):
-                jackets.add(jacket['url'])
+            if jacket and jackets.pop(jacket['url'], None) and server.owns(jacket['url']):
                 front = shelves.place(jacket['url']).with_name('cover.jpg')
                 if shelves.state(jacket) == 'changed' or not front.is_file():
-                    with suppress(Refused, OSError):  # Two jobs may want the same, and a book can do without.
-                        bring(jacket, front, quiet=True)
+                    try:
+                        bring(jacket, front, JACKET, quiet=True)
+                    except (Refused, OSError):
+                        pass  # Two jobs may want the same, and a book can do without.
+                    except ValueError as error:
+                        if 'room' in str(error):
+                            raise
             old = shelves.known.get(row['url'])
             # Someone has changed it here, and theirs stays.
             mine = old and old[2] and old[0] >= 0 and target.is_file() and target.stat().st_size != old[0]
@@ -834,13 +876,14 @@ def shared(job, cache):
             file.unlink()
     for name, row in sorted(there.items())[:200]:
         target = mirror / name
-        if name == own and target.exists() or row['size'] > 32 * MB:
+        if name == own and target.exists() or row['size'] > PLACES:
             continue
         tmp = mirror / '.incoming'
         tmp.unlink(missing_ok=True)
-        with suppress(Refused):  # One that can't be read now is read the next time.
-            server.fetch(row | dict(size=-1), tmp, lambda: None)
+        with suppress(Refused, ValueError):  # One that can't be read now is read the next time.
+            server.fetch(row | dict(size=-1), tmp, lambda: None, PLACES)
             os.replace(tmp, target)
+        tmp.unlink(missing_ok=True)
     result = sync(job | dict(folder=str(mirror)), cache)
     sent = mirror / '.sent'
     print_now = digest((mirror / own).read_text()) if (mirror / own).exists() else ''

@@ -1,4 +1,5 @@
 """Folders on a server: what they answer, where files go, and what is fetched again."""
+import contextlib
 import json
 import os
 import subprocess
@@ -62,6 +63,17 @@ class Shelf(BaseHTTPRequestHandler):
         if not self.let_in():
             return
         item = self.server.root / unquote(self.path).strip('/')
+        if item.name in self.server.endless:
+            # It never says how much there is, and sends until it is hung up on.
+            self.send_response(200)
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+            with contextlib.suppress(OSError):
+                for _ in range(600):
+                    self.wfile.write(bytes(worker.MB))
+                    self.server.sent += worker.MB
+            return
         if item.is_dir():
             self.answer(200, ''.join(f'<a href="{worker.quote(x.name)}{"/" * x.is_dir()}">x</a>' for x in item.iterdir()).encode())
             return
@@ -117,6 +129,7 @@ class ServerTest(unittest.TestCase):
     def serve(self, dav=True, secret=None):
         server = ThreadingHTTPServer(('127.0.0.1', 0), Shelf)
         server.root, server.dav, server.secret, server.cut, server.asked, server.logins = self.there, dav, secret, False, [], set()
+        server.endless, server.sent = (), 0
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -327,6 +340,55 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((ended['a.txt']['key'], self.files()), ('', ['b.txt']))
         self.assertRegex(ended['a.txt']['why'], '^HTTP Error 404')
         self.assertTrue(ended['b.txt']['key'] and got[-1]['finished'])
+
+    def test_a_cover_without_end_is_left_out(self):
+        self.put('Lyd/a.txt')
+        self.put('Lyd/b.txt')
+        self.put('Lyd/cover.jpg')
+        for dav in (True, False):
+            with self.subTest(dav=dav):
+                url = self.serve(dav)
+                self.http.endless = ('cover.jpg',)
+                home = f'home{dav}'
+                files = self.job('survey', url, home, folder=url, files=True)[-1]['files']
+                self.assertTrue(all(row['cover'] for row in files))
+                said = self.job('grab', url, home, entries=files)
+                self.assertTrue(said[-1]['finished'])
+                # The books come all the same. Of the cover nothing is left.
+                self.assertEqual(self.files(home), ['Lyd/a.txt', 'Lyd/b.txt'])
+                self.assertFalse(list((self.root / home).rglob('.partial')))
+                self.assertLess(self.http.sent, 40 * worker.MB)
+                self.assertEqual([path for _, path, _ in self.http.asked].count('/Lyd/cover.jpg'), 1)
+
+    def test_the_kernel_stops_what_gets_too_large(self):
+        # Neither curl nor smbclient is trusted to keep to it. These two write on, and tell nothing.
+        for name, url in (('curl', 'sftp://nas/Lyd/a.mp3'), ('smbclient', 'smb://nas/Lyd/a.mp3')):
+            with self.subTest(name=name):
+                file = self.root / name
+                self.tool(name, f'cat >/dev/null; exec /usr/bin/head -c 50000000 /dev/zero > "{file}"')
+                server = worker.Server(dict(url=url, user='ole', secret='x'))
+                with patch.dict(os.environ, PATH=f'{self.tools}:/usr/bin:/bin'), self.assertRaisesRegex(ValueError, 'File too large'):
+                    server.fetch(dict(url=url, size=-1), file, lambda: None, 3 * worker.MB)
+                self.assertEqual(file.stat().st_size, 3 * worker.MB)
+
+    def test_the_disk_is_not_filled(self):
+        self.put('a.txt', 'x' * 1000)
+        url = self.serve()
+        file, usage = self.root / 'a', worker.shutil.disk_usage(self.root)
+        server = worker.Server(dict(url=url))
+        row = dict(url=url + 'a.txt', size=-1)
+        for left, size in ((worker.ROOM // 2, -1), (worker.ROOM // 2 + 999, 1000), (worker.ROOM // 2 + 100, -1)):
+            with self.subTest(left=left), patch('shutil.disk_usage', return_value=usage._replace(free=left)):
+                with self.assertRaisesRegex(ValueError, 'Not enough room'):
+                    server.fetch(row | dict(size=size), file, lambda: None)
+        # Just enough is enough.
+        with patch('shutil.disk_usage', return_value=usage._replace(free=worker.ROOM // 2 + 1000)):
+            server.fetch(row | dict(size=1000), self.root / 'b', lambda: None)
+        self.assertEqual((self.root / 'b').stat().st_size, 1000)
+        # A book or an episode from the web is under the same rule.
+        with patch('shutil.disk_usage', return_value=usage._replace(free=worker.ROOM // 2)), self.assertRaisesRegex(ValueError, 'Not enough room'):
+            worker.fetch(url + 'a.txt', self.root / 'c' / 'a.txt')
+        self.assertEqual(list((self.root / 'c').iterdir()), [])
 
     def test_two_jobs_fetch_into_one_folder(self):
         names = [f'Lyd/{n}.txt' for n in range(12)]
